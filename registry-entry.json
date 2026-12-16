@@ -1,5 +1,5 @@
 {
-  "package": "@Johorion/magpie-mcloud",
+  "package": "@johorion/magpie-mcloud",
   "name": "移动云盘灵犀",
   "providers": [
     "mcloud"

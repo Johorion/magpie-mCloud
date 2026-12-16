@@ -11,7 +11,7 @@ export function sourceChannel() {
 }
 
 export function h5Version() {
-  return String(process.env.MCLOUD_H5_VERSION || "2.4.2")
+  return String(process.env.MCLOUD_H5_VERSION || "3.5.2")
 }
 
 export function requestHeaders({ authorization, version = "v1", accept = "application/json", tid } = {}) {

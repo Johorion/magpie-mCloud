@@ -72,23 +72,14 @@ export async function accountModels({ authorization, fetchImpl = fetch, signal }
     }))
     .filter((modelItem) => modelItem.code)
   const imageModels = (Array.isArray(accountConfig?.imageModelInfoList) ? accountConfig.imageModelInfoList : [])
+    .filter((modelItem) => modelItem?.enabled !== false)
     .map((modelItem) => ({
       code: String(modelItem.modelCode || "").trim(),
       name: String(modelItem.modelName || modelItem.modelCode || "").trim(),
       kind: "image",
     }))
     .filter((modelItem) => modelItem.code)
-  const videoModels = (Array.isArray(accountConfig?.videoModelInfoList) ? accountConfig.videoModelInfoList : [])
-    .map((modelItem) => ({
-      code: String(modelItem.modelCode || "").trim(),
-      name: String(modelItem.modelName || modelItem.modelCode || "").trim(),
-      kind: "video",
-    }))
-    .filter((modelItem) => modelItem.code)
-  if (!videoModels.some((modelItem) => modelItem.code === "happyhorse-1.1-r2v")) {
-    videoModels.push({ code: "happyhorse-1.1-r2v", name: "HappyHorse1.1 (r2v)", kind: "video" })
-  }
-  const models = [...chatModels, ...imageModels, ...videoModels]
+  const models = [...chatModels, ...imageModels]
 
   if (!chatModels.length) throw new UpstreamError("账号没有可用模型", { status: 502 })
 

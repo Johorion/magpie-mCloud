@@ -40,10 +40,13 @@ test("缺 message：只写中性占位，不补原因", async () => {
   assert.equal((await bodyOf(errorResponse({ status: 200, code: "10030301" }))).error.message, "上游返回 400")
 })
 
-test("模型不可用 → 404（换模型才有救）", async () => {
-  const responseObject = errorResponse({ status: 200, code: "01000001", message: "参数错误" })
-  assert.equal(responseObject.status, 404)
-  assert.equal((await bodyOf(responseObject)).error.code, CODES.modelNotFound)
+test("01000001 只说参数错误 → 400；文案点名模型才 404", async () => {
+  const parameterResponse = errorResponse({ status: 200, code: "01000001", message: "参数错误" })
+  assert.equal(parameterResponse.status, 400)
+  assert.equal((await bodyOf(parameterResponse)).error.code, CODES.invalidRequest)
+  const modelResponse = errorResponse({ status: 200, code: "01000001", message: "模型不可用" })
+  assert.equal(modelResponse.status, 404)
+  assert.equal((await bodyOf(modelResponse)).error.code, CODES.modelNotFound)
 })
 
 test("400 里出现 token 字样不等于要重新登录", async () => {
@@ -64,10 +67,9 @@ test("没有 status 的错误按 502 处理，不算我们的 bug", async () => 
   assert.equal((await bodyOf(responseObject)).error.code, CODES.upstreamError)
 })
 
-test("功能推荐卡片 → 502 + 原话", async () => {
-  const responseObject = errorResponse({ message: "上游返回了功能推荐卡片" })
-  assert.equal(responseObject.status, 502)
-  assert.match((await bodyOf(responseObject)).error.message, /推荐卡片/)
+test("卡片文案不再走错误映射（卡片作为正文返回）", async () => {
+  const responseObject = errorResponse({ message: "【云盘卡片 021（功能搜索）】没搜到你想要的功能" })
+  assert.notEqual(responseObject.status, 400)
 })
 
 test("jsonError / notImplemented 形状正确", async () => {

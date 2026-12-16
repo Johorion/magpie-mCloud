@@ -10,7 +10,7 @@ process.env.MCLOUD_USER_BASE = fakeUpstream.url
 process.env.MCLOUD_BENEFIT_BASE = fakeUpstream.url
 process.env.MCLOUD_PERSONAL_BASE = fakeUpstream.url
 
-const { uploadToCloud, uploadName, dataUrlToBuffer } = await import("../src/upload.mjs")
+const { uploadToCloud, uploadName, base64FromDataUrl, readAttachmentSource } = await import("../src/upload.mjs")
 const { LingxiPlugin } = await import("../index.mjs")
 
 const PNG = Buffer.from(
@@ -27,10 +27,10 @@ test("文件名带内容哈希（避免上游按同名去重把不同图片合�
 })
 
 test("data: URL 拆得对", () => {
-  const decodedImage = dataUrlToBuffer("data:image/png;base64," + PNG.toString("base64"))
+  const decodedImage = base64FromDataUrl("data:image/png;base64," + PNG.toString("base64"))
   assert.equal(decodedImage.mime, "image/png")
-  assert.equal(decodedImage.buffer.length, PNG.length)
-  assert.equal(dataUrlToBuffer("https://example.com/a.png"), null, "外链不是 data URL")
+  assert.equal(Buffer.from(decodedImage.base64, "base64").length, PNG.length)
+  assert.equal(base64FromDataUrl("https://example.com/a.png"), null, "外链不是 data URL")
 })
 
 test("三步上传：create → PUT → complete，拿到 fileId", async () => {
@@ -150,7 +150,7 @@ test("附件上传失败：明确报错，不发对话请求，也不静默丢�
         ],
       }),
     })
-    assert.equal(responseObject.status, 502)
+    assert.equal(responseObject.status, 500, "上传服务的 5xx 原样返回，不改写成 502")
     const errorBody = await responseObject.json()
     assert.match(errorBody.error.message, /附件上传失败/)
     assert.match(errorBody.error.message, /上传服务暂时不可用/)
@@ -196,7 +196,7 @@ test("端到端：文档分片 → attachmentTypeList:[5]", async () => {
   assert.match(chatRequest.dialogueInput.attachment.fileList[0].name, /^ai_[0-9a-f]{12}\.pdf$/)
 })
 
-test("历史里的图片不重传：只有最后一条用户消息的附件会上传", async () => {
+test("历史图片与工具结果图片都会收集，同一图片只上传一次", async () => {
   fakeUpstream.setUploadRapid(false)
   fakeUpstream.setChatHandler((_requestBody, _requestObject, responseObject) => {
     responseObject.writeHead(200, { "content-type": "text/event-stream" })
@@ -216,13 +216,25 @@ test("历史里的图片不重传：只有最后一条用户消息的附件会�
       messages: [
         { role: "user", content: [{ type: "text", text: "第一张图" }, imageAttachment] },
         { role: "assistant", content: "看到了" },
-        { role: "user", content: "那它什么颜色" },
+        {
+          role: "tool",
+          tool_call_id: "c-img",
+          name: "screenshot",
+          content: [{ type: "text", text: "工具截图如下" }, imageAttachment],
+        },
       ],
     }),
   })
-  assert.equal(fakeUpstream.uploads().length, uploadCountBefore, "历史图片不该再走一次上传")
   const chatRequest = fakeUpstream.chats().at(-1).body
-  assert.equal(chatRequest.dialogueInput.attachment, undefined, "本轮没有新附件，就不该带 attachment 字段")
+  assert.ok(chatRequest.dialogueInput.attachment, "历史/工具结果图片应上传附件")
+  assert.deepEqual(chatRequest.dialogueInput.attachment.attachmentTypeList, [3])
+  assert.equal(chatRequest.dialogueInput.attachment.fileList.length, 1, "同一张图片只挂一次")
+  const createCalls = fakeUpstream.uploads().slice(uploadCountBefore).filter((requestRecord) => requestRecord.path === "/hcy/file/create")
+  assert.equal(createCalls.length, 1, "同一张图片只上传一次")
+  const dialogue = String(chatRequest.dialogueInput.dialogue)
+  const toolResultIndex = dialogue.indexOf("工具截图如下")
+  assert.ok(toolResultIndex >= 0)
+  assert.match(dialogue.slice(toolResultIndex), /\[图片\]/, "图片要排在工具结果文字之后")
 })
 
 test("模型能力：声明了附件能力", async () => {
@@ -232,4 +244,30 @@ test("模型能力：声明了附件能力", async () => {
   const modelEntry = cfg.provider.mcloud.models["huoshan_deepseek_v4_1_flash"]
   assert.equal(modelEntry.capabilities.attachment, true)
   assert.deepEqual(modelEntry.modalities.input, ["text", "image"])
+})
+
+
+test("附件 URL 拒绝内网", async () => {
+  let calls = 0
+  const fetchImpl = async () => {
+    calls += 1
+    return new Response("x")
+  }
+  await assert.rejects(() => readAttachmentSource("http://192.168.1.10/a.png", { fetchImpl }), /内网|本机/)
+  assert.equal(calls, 0)
+})
+
+test("附件重定向到内网被拒绝", async () => {
+  let calls = 0
+  const fetchImpl = async () => {
+    calls += 1
+    return new Response(null, { status: 302, headers: { location: "http://10.0.0.1/a.png" } })
+  }
+  await assert.rejects(() => readAttachmentSource("https://example.com/a.png", { fetchImpl }), /内网|本机/)
+  assert.equal(calls, 1)
+})
+
+test("附件超过上限被拒绝", async () => {
+  const fetchImpl = async () => new Response("x", { headers: { "content-length": String(33 * 1024 * 1024) } })
+  await assert.rejects(() => readAttachmentSource("https://example.com/a.png", { fetchImpl }), /上限/)
 })

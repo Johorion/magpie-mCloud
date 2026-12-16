@@ -10,6 +10,7 @@ export const CODES = Object.freeze({
   rateLimited: "rate_limited",
   insufficientQuota: "insufficient_quota",
   upstreamError: "upstream_error",
+  upstreamIntention: "upstream_intention",
   upstreamUnavailable: "upstream_unavailable",
   upstreamTimeout: "upstream_timeout",
   notImplemented: "not_implemented",
@@ -27,7 +28,6 @@ const AUTH_TEXT = /鉴权失败|认证失败|未授权|unauthor|token.{0,6}(无�
 const OVER_LIMIT_TEXT = /超.{0,4}最大字符限制|超过.{0,4}字符限制|文本输入内容已超|exceed.{0,24}(max|maximum).{0,24}(char|length|token)/i
 const MODEL_TEXT = /模型.{0,12}(不存在|不可用|未开通)|model.{0,12}(not found|unavailable)|白名单/i
 const IMAGE_TEXT = /图片格式不支持|图片.{0,6}(不支持|无法处理)|unsupported image/i
-const CARD_TEXT = /功能推荐卡片|推荐以下功能|为您推荐|为你推荐/
 
 function errorBody({ message, code, type, status }) {
   return { error: { message: String(message || ""), type, code, status } }
@@ -71,11 +71,11 @@ export function errorResponse(err) {
   if (errorCode === UPSTREAM.overLimit || OVER_LIMIT_TEXT.test(message)) {
     return jsonError(400, message || upstreamFallback(400), CODES.contextLengthExceeded)
   }
-  if (errorCode === UPSTREAM.model || MODEL_TEXT.test(message)) {
+  if (MODEL_TEXT.test(message)) {
     return jsonError(404, message || upstreamFallback(404), CODES.modelNotFound, "model_not_found")
   }
-  if (CARD_TEXT.test(message)) {
-    return jsonError(502, message || "上游返回功能推荐卡片", CODES.upstreamError)
+  if (errorCode === UPSTREAM.model) {
+    return jsonError(400, message || upstreamFallback(400), CODES.invalidRequest)
   }
   if (IMAGE_TEXT.test(message)) {
     return jsonError(400, message || upstreamFallback(400), CODES.invalidRequest)

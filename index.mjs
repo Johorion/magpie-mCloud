@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs"
 import {
   accountModels,
   ensureModel,
@@ -13,90 +14,130 @@ import { generateImages } from "./src/images.mjs"
 import { accountLabel, isExpired, maskPhone, normalizeCredential } from "./src/credential.mjs"
 import { CODES, errorResponse, jsonError, notImplemented, signInRequired } from "./src/errors.mjs"
 import { ICON } from "./src/icon.mjs"
-import { PROVIDER, PROVIDER_NAME, fallbackModels, fromAccountConfig } from "./src/models.mjs"
+import { EXPORT_ACTION_ID, exportAccountsMessage, withExportAction } from "./src/export-accounts.mjs"
+import { IMAGE_COMMAND } from "./src/protocol.mjs"
+import { PROVIDER, PROVIDER_NAME, apiModelIdOf, fallbackModels, fromAccountConfig } from "./src/models.mjs"
 import { DEFAULT_BUDGET, DEFAULT_HISTORY_BUDGET } from "./src/prompt.mjs"
-import { formatTokens, readTokenBenefit } from "./src/usage.mjs"
-import { ATTACH, dataUrlToBuffer, imageUrlOf, uploadName, uploadToCloud } from "./src/upload.mjs"
+import { selectToolsForChoice } from "./src/tools.mjs"
+import { readMemberPlan, readTokenBenefit, tokenWindowFromBenefit } from "./src/usage.mjs"
+import {
+  ATTACH,
+  imageUrlOf,
+  fileSourceOf,
+  preparePng,
+  readAttachmentSource,
+  uploadBase64,
+  uploadToCloud,
+} from "./src/upload.mjs"
 
 const PROVIDER_SDK = "@ai-sdk/openai-compatible"
 
-const BROWSER_MISSING_TEXT = "本机没有可用的 Chrome 或 Edge，登录窗口开不了。请先安装 Chrome 或 Edge，再重试。"
+const LOGIN_HELP =
+  "在任意一台装了浏览器的电脑打开 " +
+  LOGIN_PAGE +
+  " 并登录，然后在浏览器按 F12 → Console，运行 MCloudVM.$store.state.auth.token，复制输出的令牌；" +
+  "把结果拼成 mobile:手机号:令牌，或者整条 Basic 令牌，粘到这里的输入框。"
 
-function browserWindowUnavailable(instructionsText = BROWSER_MISSING_TEXT) {
+const BROWSER_MISSING_TEXT = `本机没有可用的 Chromium 内核浏览器，登录窗口开不了。${LOGIN_HELP}`
+const BROWSER_DISABLED_TEXT = `浏览器登录被环境变量 MCLOUD_DISABLE_CDP 关掉了。${LOGIN_HELP}`
+
+const PASTE_TOKEN_TEXT = `粘贴云盘登录令牌：整条 Basic 令牌，或者 mobile:手机号:令牌。取法：${LOGIN_HELP}`
+
+function pasteBackFlow(instructionsText, client) {
   return {
-    url: "",
+    url: LOGIN_PAGE,
     opened: true,
-    method: "auto",
+    method: "code",
     instructions: instructionsText,
-    async callback() {
-      return { type: "failed", error: instructionsText }
+    async callback(code) {
+      return loginWithToken(code, client)
     },
   }
 }
 
-const BROWSER_DISABLED_TEXT = "浏览器登录被环境变量 MCLOUD_DISABLE_CDP 关掉了。删掉这个环境变量再试。"
-
-const MAX_ATTACHMENTS = 8
-
-const DEFAULT_MAX_CONCURRENCY = 20
-const HIGHEST_MAX_CONCURRENCY = 20
-
-function maximumConcurrency() {
-  const configuredValue = Number(process.env.MCLOUD_MAX_CONCURRENCY)
-  if (Number.isFinite(configuredValue) && configuredValue >= 1 && configuredValue <= HIGHEST_MAX_CONCURRENCY) {
-    return Math.floor(configuredValue)
-  }
-  return DEFAULT_MAX_CONCURRENCY
-}
-
-async function collectAttachment({ authorization, messages, signal }) {
-  const lastUser = [...(messages || [])].reverse().find((messageEntry) => messageEntry?.role === "user")
-  if (!lastUser || !Array.isArray(lastUser.content)) return null
+async function collectAttachment({ authorization, messages, signal, fetchImpl = fetch }) {
+  const messageList = Array.isArray(messages) ? messages : []
+  const lastUser = [...messageList]
+    .reverse()
+    .find((messageEntry) => messageEntry?.role === "user" && !messageEntry.synthetic) ||
+    [...messageList].reverse().find((messageEntry) => messageEntry?.role === "user")
+  if (!messageList.length) return null
 
   const fileList = []
   const attachmentTypes = new Set()
+  const seenImageSources = new Set()
 
   const addFileEntry = (fileId, fileName) => {
-    if (fileList.length >= MAX_ATTACHMENTS) return
+    if (!fileId) return
     if (fileList.some((existingFile) => existingFile.fileId === fileId)) return
     fileList.push({ fileId, name: fileName })
   }
 
-  for (const contentPart of lastUser.content) {
-    if (fileList.length >= MAX_ATTACHMENTS) break
-    if (contentPart?.type === "image_url" || contentPart?.type === "image") {
-      const imageFile = dataUrlToBuffer(imageUrlOf(contentPart))
-      if (!imageFile) continue
-      const uploadedImage = await uploadToCloud({
-        authorization,
-        buffer: imageFile.buffer,
-        mime: imageFile.mime,
-        signal,
-      })
-      addFileEntry(uploadedImage.fileId, uploadedImage.name)
-      attachmentTypes.add(ATTACH.image)
-      continue
-    }
-    if (contentPart?.type === "file" || contentPart?.type === "input_file") {
-      const documentName = contentPart.filename || contentPart.file?.filename || contentPart.name || "file"
-      const documentFile = dataUrlToBuffer(
-        contentPart.file?.file_data || contentPart.file_data || contentPart.data || contentPart.file?.data,
-      )
-      if (!documentFile) continue
-      const uploadedDocument = await uploadToCloud({
-        authorization,
-        buffer: documentFile.buffer,
-        name: uploadName(documentFile.buffer, documentName),
-        mime: documentFile.mime,
-        signal,
-      })
-      addFileEntry(uploadedDocument.fileId, uploadedDocument.name)
-      attachmentTypes.add(ATTACH.document)
+  const uploadLoadedSource = async (loadedSource, originalName, attachmentKind) => {
+    const isPng = String(loadedSource.mime || "").toLowerCase() === "image/png"
+    const uploadedFile = loadedSource.base64
+      ? await uploadBase64({
+          authorization,
+          base64Text: loadedSource.base64,
+          originalName,
+          mime: loadedSource.mime,
+          signal,
+          fetchImpl,
+          ...(isPng ? { transform: preparePng } : {}),
+        })
+      : await uploadToCloud({
+          authorization,
+          buffer: isPng ? preparePng(loadedSource.buffer) : loadedSource.buffer,
+          originalName,
+          mime: loadedSource.mime,
+          signal,
+          fetchImpl,
+        })
+    addFileEntry(uploadedFile.fileId, uploadedFile.name)
+    attachmentTypes.add(attachmentKind)
+  }
+
+  for (const messageEntry of messageList) {
+    if (!Array.isArray(messageEntry?.content)) continue
+    const isLastUser = messageEntry === lastUser
+    for (const contentPart of messageEntry.content) {
+      if (contentPart?.type === "image_url" || contentPart?.type === "image") {
+        const imageSource = imageUrlOf(contentPart)
+        if (!imageSource || seenImageSources.has(imageSource)) continue
+        seenImageSources.add(imageSource)
+        const loadedSource = await readAttachmentSource(imageSource, { fetchImpl, signal })
+        if (!loadedSource) continue
+        await uploadLoadedSource(loadedSource, `图片.${mimeExtension(loadedSource.mime)}`, ATTACH.image)
+        continue
+      }
+      if (!isLastUser) continue
+      if (contentPart?.type === "file" || contentPart?.type === "input_file") {
+        const documentName = contentPart.filename || contentPart.file?.filename || contentPart.name || "file"
+        const loadedSource = await readAttachmentSource(fileSourceOf(contentPart), {
+          originalName: documentName,
+          fetchImpl,
+          signal,
+        })
+        if (!loadedSource) continue
+        await uploadLoadedSource(loadedSource, documentName, ATTACH.document)
+      }
     }
   }
 
   if (!fileList.length) return null
   return { attachmentTypeList: [...attachmentTypes], fileList }
+}
+
+function mimeExtension(mime) {
+  const extensionByMime = {
+    "image/png": "png",
+    "image/jpeg": "jpg",
+    "image/webp": "webp",
+    "image/gif": "gif",
+    "image/bmp": "bmp",
+    "application/pdf": "pdf",
+  }
+  return extensionByMime[String(mime || "").toLowerCase()] || "bin"
 }
 
 function readRawCredential(auth) {
@@ -111,9 +152,7 @@ function credentialOf(auth) {
   if (!rawToken) {
     return {
       ok: false,
-      response: signInRequired(
-        "还没有登录：给「移动云盘灵犀」添加账号，用浏览器登录一次",
-      ),
+      response: signInRequired("还没有登录：给「移动云盘灵犀」添加账号，用浏览器登录一次"),
     }
   }
   const normalizedCredential = normalizeCredential(rawToken)
@@ -141,10 +180,49 @@ function successFrom(loginResult) {
   return {
     type: "success",
     access: loginResult.authorization,
+    refresh: "",
     accountId: maskPhone(loginResult.account) || loginResult.account || "云盘账号",
     ...(loginResult.userId ? { uid: loginResult.userId } : {}),
     ...(loginResult.expiresAt ? { expires: loginResult.expiresAt } : {}),
   }
+}
+
+async function persistAccount(client, successResult) {
+  if (!client?.auth?.set) return
+  try {
+    await client.auth.set({
+      path: { id: PROVIDER },
+      body: {
+        type: "oauth",
+        access: successResult.access,
+        refresh: "",
+        expires: successResult.expires || 0,
+        accountId: successResult.accountId,
+        ...(successResult.uid ? { uid: successResult.uid } : {}),
+      },
+    })
+  } catch {}
+}
+
+async function loginWithToken(rawTokenText, client) {
+  const normalizedCredential = normalizeCredential(rawTokenText)
+  if (!normalizedCredential.ok) return { type: "failed", error: normalizedCredential.message }
+  const credential = normalizedCredential.credential
+  const verification = await verifyCredential(credential.authorization).catch((verifyError) => ({
+    ok: false,
+    reason: String(verifyError?.message || verifyError),
+  }))
+  if (!verification.ok) {
+    return { type: "failed", error: `令牌没通过校验：${String(verification.reason || "未知原因").slice(0, 300)}` }
+  }
+  const success = successFrom({
+    authorization: credential.authorization,
+    account: credential.account,
+    userId: verification.userId,
+    expiresAt: credential.expiresAt,
+  })
+  await persistAccount(client, success)
+  return success
 }
 
 async function modelSettings({ authorization, modelType, signal }) {
@@ -173,69 +251,63 @@ function usageOf(turnResult) {
 }
 
 function turnFailure(turnResult) {
-  if (turnResult.error) {
-    return {
-      message: turnResult.error,
-      code: turnResult.code || CODES.upstreamError,
-      status: turnResult.status || 502,
-    }
+  if (!turnResult.error) return null
+  const intentionError = turnResult.error.startsWith("上游返回文生图指令")
+  return {
+    message: turnResult.error,
+    code: intentionError ? CODES.upstreamIntention : turnResult.code || CODES.upstreamError,
+    status: intentionError ? 400 : 502,
   }
-  if (turnResult.card) {
-    return {
-      message: "上游返回功能推荐卡片，没有回答正文",
-      code: CODES.upstreamError,
-      status: 502,
-    }
-  }
-  return null
 }
 
 function attachmentFailure(attachmentError) {
+  const failureText = String(attachmentError?.message || attachmentError)
+  const downloadFailed = failureText.includes("附件下载失败")
+  const failureStatus = Number(attachmentError?.status) || (downloadFailed ? 400 : 502)
   return jsonError(
-    502,
-    `附件上传失败：${String(attachmentError?.message || attachmentError)}`,
-    CODES.upstreamError,
+    failureStatus,
+    `附件上传失败：${failureText}`,
+    failureStatus === 400 ? CODES.invalidRequest : CODES.upstreamError,
   )
 }
 
-export const LingxiPlugin = async () => {
+function imageMarkdownOf(images) {
+  return images.map((imageEntry) => `![图片](${imageEntry.url})`).join("\n")
+}
+
+export const LingxiPlugin = async (input = {}, options = {}) => {
   return {
     async config(providerConfig) {
       providerConfig.provider ??= {}
+      const providerWebsite = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8")).magpie
+        .providers.mcloud.website
       providerConfig.provider[PROVIDER] ??= {
         name: PROVIDER_NAME,
         npm: PROVIDER_SDK,
         api: AI_BASE,
         models: fallbackModels(),
       }
+      providerConfig.provider[PROVIDER].website ??= providerWebsite
     },
 
     auth: {
       provider: PROVIDER,
       icon: ICON,
-      maxConcurrency: maximumConcurrency(),
+      maxConcurrency: 20,
 
       methods: [
         {
           type: "oauth",
           label: "浏览器登录",
           async authorize() {
-            if (process.env.MCLOUD_DISABLE_CDP === "1") return browserWindowUnavailable(BROWSER_DISABLED_TEXT)
-            if (!findBrowser(process.env)) return browserWindowUnavailable()
+            if (process.env.MCLOUD_DISABLE_CDP === "1") return pasteBackFlow(BROWSER_DISABLED_TEXT, input?.client)
+            if (!findBrowser(process.env)) return pasteBackFlow(BROWSER_MISSING_TEXT, input?.client)
             let loginSession
             try {
               loginSession = await startLoginWindow()
             } catch (launchError) {
               const launchMessage = String(launchError?.message || launchError)
-              return {
-                url: "",
-                opened: true,
-                method: "auto",
-                instructions: `登录窗口没打开。${launchMessage}`,
-                async callback() {
-                  return { type: "failed", error: `登录窗口没打开。${launchMessage}` }
-                },
-              }
+              return pasteBackFlow(`登录窗口没打开。${launchMessage}${LOGIN_HELP}`, input?.client)
             }
 
             return {
@@ -248,18 +320,35 @@ export const LingxiPlugin = async () => {
               async callback() {
                 try {
                   const captured = await loginSession.waitForLogin({ verify: verifyCredential })
-                  if (captured.ok) {
-                    return successFrom({
-                      authorization: captured.authorization,
-                      account: captured.account,
-                      userId: captured.userId,
-                      expiresAt: normalizeCredential(captured.authorization).credential?.expiresAt || null,
-                    })
+                  if (!captured.ok) {
+                    return { type: "failed", error: `${captured.reason}。请重新点登录，在窗口里再扫码一次。` }
                   }
-                  return { type: "failed", error: `${captured.reason}。请重新点登录，在窗口里再扫码一次。` }
+                  const success = successFrom({
+                    authorization: captured.authorization,
+                    account: captured.account,
+                    userId: captured.userId,
+                    expiresAt: normalizeCredential(captured.authorization).credential?.expiresAt || null,
+                  })
+                  await persistAccount(input?.client, success)
+                  return success
                 } finally {
                   loginSession.stop()
                 }
+              },
+            }
+          },
+        },
+        {
+          type: "oauth",
+          label: "粘贴令牌",
+          async authorize() {
+            return {
+              url: LOGIN_PAGE,
+              opened: false,
+              method: "code",
+              instructions: PASTE_TOKEN_TEXT,
+              async callback(code) {
+                return loginWithToken(code, input?.client)
               },
             }
           },
@@ -321,6 +410,30 @@ export const LingxiPlugin = async () => {
               const prompt = String(imageBody.prompt || "").trim()
               if (!prompt) return jsonError(400, "images/generations 需要非空的 prompt", CODES.invalidRequest)
               const requestedImageCount = Math.max(1, Math.min(4, Number(imageBody.n) || 1))
+              const requestedImageModel = String(imageBody.model || "").trim()
+              let resolvedImageModel = requestedImageModel
+              if (requestedImageModel) {
+                const fallbackCatalog = fallbackModels()
+                const rawModelId = requestedImageModel.replace(/^mcloud\//, "")
+                const fallbackMatch = Object.values(fallbackCatalog).some(
+                  (modelRecord) =>
+                    modelRecord.id === rawModelId ||
+                    modelRecord.api?.id === rawModelId ||
+                    modelRecord.name === rawModelId,
+                )
+                if (fallbackMatch) {
+                  resolvedImageModel = apiModelIdOf(requestedImageModel, fallbackCatalog)
+                } else {
+                  try {
+                    const liveCatalog = fromAccountConfig({
+                      models: await accountModels({ authorization: credential.authorization }),
+                    })
+                    resolvedImageModel = apiModelIdOf(requestedImageModel, liveCatalog)
+                  } catch {
+                    resolvedImageModel = rawModelId
+                  }
+                }
+              }
               try {
                 const userId = await ensureUserId({ authorization: credential.authorization })
                 const generated = await generateImages({
@@ -328,13 +441,25 @@ export const LingxiPlugin = async () => {
                   userId,
                   prompt,
                   sessionId: String(imageBody.session_id || ""),
+                  signal: init?.signal,
                 })
+                const imageData = []
+                for (const imageItem of generated.data.slice(0, requestedImageCount)) {
+                  let b64Json = ""
+                  try {
+                    const downloaded = await readAttachmentSource(imageItem.url, { signal: init?.signal })
+                    if (downloaded?.buffer?.length) b64Json = downloaded.buffer.toString("base64")
+                  } catch {}
+                  imageData.push(
+                    b64Json
+                      ? { b64_json: b64Json, revised_prompt: prompt }
+                      : { url: imageItem.url, revised_prompt: prompt },
+                  )
+                }
                 return Response.json({
                   created: generated.created,
-                  data: generated.data.slice(0, requestedImageCount).map((imageItem) => ({
-                    url: imageItem.url,
-                    revised_prompt: prompt,
-                  })),
+                  ...(resolvedImageModel ? { model: resolvedImageModel } : {}),
+                  data: imageData,
                 })
               } catch (errorObject) {
                 return errorResponse(errorObject)
@@ -361,9 +486,7 @@ export const LingxiPlugin = async () => {
             if (!Array.isArray(parsedBody.messages) || parsedBody.messages.length === 0) {
               return jsonError(400, "messages 不能为空", CODES.invalidRequest)
             }
-            const tools = parsedBody.tool_choice === "none"
-              ? []
-              : (Array.isArray(parsedBody.tools) ? parsedBody.tools : [])
+            const { tools, required: toolsRequired } = selectToolsForChoice(parsedBody.tools, parsedBody.tool_choice)
 
             const abortController = new AbortController()
             const outerSignal = init?.signal ?? (reqInput instanceof Request ? reqInput.signal : undefined)
@@ -388,18 +511,21 @@ export const LingxiPlugin = async () => {
             }
 
             if (modelId && !resolvedModelType) {
-              const accountCatalog = await accountModels({ authorization: credential.authorization }).catch(() => [])
-              const mediaModel = accountCatalog.find((modelItem) => modelItem.code === modelId || modelItem.name === modelId)
-              if (mediaModel && mediaModel.kind !== "chat") {
-                const mediaName = mediaModel.kind === "image" ? "图片" : "视频"
-                return jsonError(
-                  400,
-                  `${modelId} 是${mediaName}生成模型，不走 /chat/completions；请使用对应的${mediaName}生成入口`,
-                  CODES.invalidRequest,
+              const accountCatalog = await accountModels({ authorization: credential.authorization }).catch(() => null)
+              if (accountCatalog) {
+                const mediaModel = accountCatalog.find(
+                  (modelItem) => modelItem.code === modelId || modelItem.name === modelId,
                 )
-              }
-              if (!mediaModel) {
-                return jsonError(404, `未知模型：${modelId}`, CODES.modelNotFound)
+                if (mediaModel && mediaModel.kind !== "chat") {
+                  return jsonError(
+                    400,
+                    `${modelId} 是图片生成模型，不走 /chat/completions；请使用 /v1/images/generations`,
+                    CODES.invalidRequest,
+                  )
+                }
+                if (!mediaModel) {
+                  return jsonError(404, `未知模型：${modelId}`, CODES.modelNotFound)
+                }
               }
             }
 
@@ -432,6 +558,7 @@ export const LingxiPlugin = async () => {
                 userId,
                 messages: parsedBody.messages || [],
                 tools,
+                toolsRequired,
                 stripToolMarkers: parsedBody.tool_choice === "none",
                 attachment,
                 system: (parsedBody.messages || [])
@@ -452,11 +579,46 @@ export const LingxiPlugin = async () => {
                 ? runAccountExclusive(credential.authorization, () => executeTurn(hooks))
                 : executeTurn(hooks)
 
+            const imagesForTurn = async (turnResult) => {
+              if (turnResult.command !== IMAGE_COMMAND && turnResult.resultType !== 4) return null
+              let imageList = turnResult.images || []
+              if (!imageList.length) {
+                const imagePrompt = String(turnResult.text || "").trim()
+                if (!imagePrompt) {
+                  return jsonError(
+                    400,
+                    `上游返回文生图指令（${turnResult.commandLabel || IMAGE_COMMAND}），但没有给出可用的提示词`,
+                    CODES.upstreamIntention,
+                  )
+                }
+                try {
+                  const generated = await generateImages({
+                    authorization: credential.authorization,
+                    userId,
+                    prompt: imagePrompt,
+                    sessionId: turnResult.sessionId || "",
+                    signal: abortController.signal,
+                  })
+                  imageList = generated.data
+                } catch (errorObject) {
+                  return jsonError(
+                    502,
+                    `图片生成失败：${String(errorObject?.message || errorObject)}；上游给出的提示词：${imagePrompt.slice(0, 300)}`,
+                    CODES.upstreamError,
+                  )
+                }
+              }
+              return { content: imageMarkdownOf(imageList) }
+            }
+
             if (!wantsStream) {
               try {
                 const turnResult = await callTurn({})
                 const failure = turnFailure(turnResult)
                 if (failure) return jsonError(failure.status, failure.message, failure.code)
+                const imageAnswer = await imagesForTurn(turnResult)
+                if (imageAnswer instanceof Response) return imageAnswer
+                const answerText = imageAnswer ? imageAnswer.content : turnResult.text
                 return Response.json({
                   id: `chatcmpl-${crypto.randomUUID()}`,
                   object: "chat.completion",
@@ -467,7 +629,7 @@ export const LingxiPlugin = async () => {
                       index: 0,
                       message: {
                         role: "assistant",
-                        content: turnResult.text || (turnResult.toolCalls.length ? null : ""),
+                        content: answerText || (turnResult.toolCalls.length ? null : ""),
                         ...(turnResult.reasoning ? { reasoning_content: turnResult.reasoning } : {}),
                         ...(turnResult.toolCalls.length
                           ? {
@@ -526,19 +688,31 @@ export const LingxiPlugin = async () => {
                     }))
                     send(errorPayload)
                   } else {
-                    turnResult.toolCalls.forEach((toolCall, toolIndex) =>
-                      chunk({
-                        tool_calls: [
-                          {
-                            index: toolIndex,
-                            id: toolCall.id,
-                            type: "function",
-                            function: { name: toolCall.name, arguments: toolCall.arguments },
-                          },
-                        ],
-                      }),
-                    )
-                    chunk({}, turnResult.toolCalls.length ? "tool_calls" : "stop")
+                    const imageAnswer = await imagesForTurn(turnResult)
+                    if (imageAnswer instanceof Response) {
+                      const errorPayload = await imageAnswer.json().catch(() => ({
+                        error: { message: "图片生成失败" },
+                      }))
+                      send(errorPayload)
+                    } else {
+                      if (imageAnswer) chunk({ content: imageAnswer.content })
+                      else if (!turnResult.emitted && turnResult.text && turnResult.toolCalls.length === 0) {
+                        chunk({ content: turnResult.text })
+                      }
+                      turnResult.toolCalls.forEach((toolCall, toolIndex) =>
+                        chunk({
+                          tool_calls: [
+                            {
+                              index: toolIndex,
+                              id: toolCall.id,
+                              type: "function",
+                              function: { name: toolCall.name, arguments: toolCall.arguments },
+                            },
+                          ],
+                        }),
+                      )
+                      chunk({}, turnResult.toolCalls.length ? "tool_calls" : "stop")
+                    }
                   }
                   send({
                     id: messageId,
@@ -588,36 +762,37 @@ export const LingxiPlugin = async () => {
           try {
             failureMessage = JSON.parse(failureText)?.error?.message || ""
           } catch {}
-          return { error: failureMessage || "灵犀令牌不可用，请重新登录", signIn: "expired" }
+          return withExportAction({ error: failureMessage || "灵犀令牌不可用，请重新登录", signIn: "expired" })
         }
         const activeCredential = credentialState.credential
         const expired = isExpired(activeCredential)
-        const until = activeCredential.expiresAt || undefined
 
-        let tokenWindow = null
+        let tokenWindows = []
+        let planName = ""
         try {
           const userId = await ensureUserId({ authorization: activeCredential.authorization })
-          const tokenBenefit = await readTokenBenefit({ authorization: activeCredential.authorization, userId })
-          if (tokenBenefit.granted > 0) {
-            const usedPercent = Math.round((tokenBenefit.used / tokenBenefit.granted) * 10000) / 100
-            tokenWindow = {
-              name: "Token",
-              used: usedPercent,
-              amount: tokenBenefit.used,
-              limit: tokenBenefit.granted,
-              unit: "Token",
-              display: `剩余 ${formatTokens(tokenBenefit.balance)}`,
-            }
-          }
+          const [tokenBenefit, memberPlan] = await Promise.all([
+            readTokenBenefit({ authorization: activeCredential.authorization, userId }).catch(() => null),
+            readMemberPlan({ authorization: activeCredential.authorization, userId }).catch(() => null),
+          ])
+          if (tokenBenefit) tokenWindows = [tokenWindowFromBenefit(tokenBenefit)]
+          if (memberPlan) planName = memberPlan
         } catch {}
 
-        return {
-          plan: PROVIDER_NAME,
+        return withExportAction({
+          ...(planName ? { plan: planName } : {}),
           user: accountLabel(activeCredential) || undefined,
-          until,
-          renew: "off",
           signIn: expired ? "expired" : "kept",
-          windows: tokenWindow ? [tokenWindow] : [],
+          windows: tokenWindows,
+        })
+      },
+
+      async action(_getAuth, _provider, { id: actionId } = {}) {
+        if (actionId !== EXPORT_ACTION_ID) return { message: `未知动作：${String(actionId ?? "")}` }
+        try {
+          return exportAccountsMessage({ providers: [PROVIDER], home: options.homeDirectory })
+        } catch (error) {
+          return { message: `导出失败：${String(error?.message ?? error).slice(0, 280)}` }
         }
       },
     },

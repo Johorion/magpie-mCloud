@@ -170,5 +170,49 @@ const sourceModuleFiles = fileSystem
   else checkPassed("变量与函数名都表明用途（无单字母/双字母名）")
 }
 
+{
+  const { fallbackModels } = await import(pathToFileURL(path.join(REPOSITORY_ROOT, "src", "models.mjs")).href)
+  const catalog = fallbackModels()
+  const limitOffences = []
+  for (const [modelId, modelEntry] of Object.entries(catalog)) {
+    if (!modelEntry.capabilities.output.text) continue
+    if (!(modelEntry.limit?.context > 0)) limitOffences.push(`${modelId}: limit.context 不是正数`)
+    if (!(modelEntry.limit?.output > 0)) limitOffences.push(`${modelId}: limit.output 不是正数`)
+  }
+  if (limitOffences.length) limitOffences.forEach(checkFailed)
+  else checkPassed(`聊天模型的 limit.context 与 limit.output 都有正数（${Object.keys(catalog).length} 个模型）`)
+}
+
+{
+  const documentLimits = [
+    ["README.md", 80],
+    ["docs/parity.md", 45],
+    ["docs/protocol.md", 260],
+  ]
+  const lengthOffences = []
+  for (const [documentPath, lineLimit] of documentLimits) {
+    if (!repositoryPathExists(documentPath)) {
+      lengthOffences.push(`${documentPath}: 不存在`)
+      continue
+    }
+    const lineCount = readRepositoryFile(documentPath).split("\n").length
+    if (lineCount > lineLimit) lengthOffences.push(`${documentPath}: ${lineCount} 行，上限 ${lineLimit}`)
+  }
+  if (lengthOffences.length) lengthOffences.forEach(checkFailed)
+  else checkPassed("文档篇幅在上限内（README 80 / parity 45 / protocol 260）")
+}
+
+{
+  const parityPath = "docs/parity.md"
+  if (!repositoryPathExists(parityPath)) checkFailed("docs/parity.md 缺失")
+  else {
+    const parityRows = readRepositoryFile(parityPath)
+      .split("\n")
+      .filter((parityLine) => parityLine.startsWith("| ") && !parityLine.startsWith("| 维度") && !parityLine.startsWith("|---"))
+    if (parityRows.length === 11) checkPassed("docs/parity.md 有 11 个维度")
+    else checkFailed(`docs/parity.md 维度数不是 11：${parityRows.length}`)
+  }
+}
+
 console.log(failureCount ? `\n${failureCount} 项未通过` : "\n全部通过")
 process.exit(failureCount ? 1 : 0)

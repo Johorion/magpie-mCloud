@@ -1,11 +1,77 @@
 # CHANGELOG
 
+## 0.1.25 — 2026-12-16 工具结果图片迁移测试与真实复测
+
+- 修复 `src/tools.mjs` 两处过短局部变量名（`id` → `expectedRequestId`），`node tools/check.mjs` 全部通过。
+- 测试：新增端到端「工具结果图片迁移」用例（`role:"tool"` 里的 `image_url` 移入后续 user 消息、保留工具结果文字并挂 attachment），工具调用 request_id/转义/历史回传覆盖保持；`node --test "tests/**/*.test.mjs"` 200 项通过。
+- 真实账号复测（mcloud / 178****4697）：`Seedream-5.0-flash-image` 经 `/v1/images/generations` 200，28.4s，`b64_json` 5,976,996 字节，响应 `model=Seedream-5.0-flash`；`huoshan_deepseek_v4_1_flash` 工具第 1 轮非流/流式 200 `finish_reason=tool_calls`（`get_weather` 参数 `{"city":"上海"}`），带 `role:"tool"` 第 2 轮 200 `finish_reason=stop` 返回「23°C」；额度窗口 26760/500000 Token。
+- 文档：`docs/reverse/mcloud/reconcile.md` 补 2026-12-16 真机记录；`docs/protocol.md` 保持原行数上限。
+
+## 0.1.24 — 2026-12-14
+
+对照云盘 Android 13.4.2 清掉上一轮未决项。证据在 `docs/protocol.md`、`docs/reverse/mcloud/`。
+
+- **卡片回答**：只有卡片没有正文时不再回 400，改为 200 文本 `【云盘卡片 021（功能搜索）】<上游文案>`，`finish_reason:"stop"`；没有文案时写「需要在中国移动云盘 App 里操作」。实测「把 D:\照片\a.jpg 传到网盘根目录」返回 200 与卡片原文。
+- **图片持久化**：`/v1/images/generations` 生成后立即下载并返回 `b64_json`（实测 6,251,411 字节 PNG），下载失败才回退 `url`。宿主不再依赖 24 小时签名链接。
+- **PNG**：上一轮「1 bit PNG 被拒」是误判。矩阵实测 RGB 8 bit（32/64/256）、RGBA、调色板 1/8 bit、灰度 1/8 bit 全部通过；失败文件是 IHDR/IDAT CRC 坏、块边界断裂。上传前校验块结构与 CRC，坏 CRC 无损重算（实测修复后回答「红色」），截断文件返回 400「图片不是完整的 PNG：<原因>」。
+- **倍率**：删除全部静态 `rate` 表。实测两轮（999+4803 字、1499+18279 字）前后 `benefitUsed` 与 `totalTokens` 都是 26760（含 65 秒等待），`tokenRatio` 全为 null、`paid:false`：扣费为 0，不写倍率、不标免费。
+- **套餐**：`queryUserBenefits {account, isNeedBenefit:0}` 用 Basic 令牌实测 200，推翻「调不动」结论；有 `memberLvName` 时写 `plan`，本账号 `userSubMemberList` 为空，卡片不写。
+- **视频**：从 Dex 与 bundle 定位 config/get、estimate、create、query、batchGet、myWorks、retry、delete、transferFile。实测 create（generateMode 2 文生视频）返回 `{taskId, estimatedTokens, userBalance, sufficient:false}`，query 返回 `taskStatus:3` + `10000007`。成功态 `file`、状态 0/1/2、下载字段未核实；最便宜任务 2,106,500 tokens 高于余额 473,240，无模型实测成功，所以模型不列、`/v1/videos` 不实现。契约与缺口表见 `docs/protocol.md` 八。
+- **测试**：新增 `tests/png.test.mjs`（6 项）与卡片、b64、plan 用例；`node --test` 187 项全绿，`node tools/check.mjs` 全过。
+- **清理**：删除云盘 `AI空间/AI助手/对话文件` 下本轮测试生成的 15 个 `ai_*` 文件（8 个 PNG 格式矩阵、红/蓝 256 PNG、坏 CRC PNG、PDF/DOCX、Python logo、1 个 64×64 PNG）；删后复查目录只剩 6 个 2026-11-29 至 12-06 的旧上传，不属于本轮，未删除。目录列举与删除接口实测：`/hcy/file/search`（`pageInfo.pageCursor`）与 `/hcy/file/batchDelete`（`fileIds`），记入 `endpoints.json`。
+
+## 0.1.23 — 2026-12-13
+
+- 工具解析支持未闭合 `<tool_call>`：qwen3.8-flash 实测只输出开标签和 JSON，旧解析当正文；现在解析成 `tool_calls`，残留 `</arg_value>`/`<parameter>` 标签清掉。
+- 附件 URL 安全：拒绝本机/内网（10/172.16-31/192.168/169.254 等），单文件 32 MiB 上限，最多 3 次重定向，30 秒超时。
+- 工具调用按模型实测收口：11 个聊天模型返回 `tool_calls`；`huoshan_glm_5_3` 只回文字、`jiutian` 带工具提示返回空正文，两个模型 `toolcall` 改为 false。
+对照云盘 Android 13.4.2（APK `mCloud_13.4.2_30134229_000.apk`，SHA256 `b0a5e894…8b59d8`）重做逆向并修复。
+
+- **视觉**：公网 `image_url` 之前被丢弃（只留 `[图片]` 文本）。现在先下载（带浏览器 UA）再走三步上传，挂 `attachmentTypeList:[3]`。实测 Python 官方 logo 回答「Python」，256×256 纯红 PNG 回答「红色」（`docs/protocol.md` 五）。
+- **文生图两段式**：上游对「画一张…」先回 `outputCommand.command:"002"` 与润色提示词，旧版把润色文案当正文。现在扣住正文，自动再发 `dialogueInput.command:{command:"002"}`，返回 `![图片](url)`。流式与非流式都实测通过。
+- **正文归因**：卡片不再固定报「没有回答正文」。按 `INTENTION_COMMANDS`/`SUB_INTENTION_COMMANDS` 译出指令名并带 `leadCopy.promptCopy`，返回 400 `upstream_intention`。`tool_choice=none` 抹掉标记后单独归因。
+- **工具调用**：新增 `tool_choice` 的 `required` 与指定函数（只发该函数清单 + 必调提示）；非法 JSON 拒绝原因补期望形状与 160 字片段。上游 13.4.2 无原生工具协议（全量 bundle 0 命中），仍是提示词模拟。
+- **登录**：无浏览器或 `MCLOUD_DISABLE_CDP=1` 时不再直接失败，返回 `method:"code"` + 登录地址 + 粘贴步骤；新增「粘贴令牌」方法。登录成功立即 `client.auth.set` 并先校验。
+- **模型**：删除发明的 `happyhorse-1.1-r2v`、白名单外的 Kimi 与 3 个视频模型，目录 15 个（13 聊天 + 2 图片）；`limit.output` 由 0 改为 32768（实测下界：单轮 133346 字符、`stop`）；删除假的 `variants` 档位。
+- **额度**：`used > 0` 输出 `marker`；删除把 provider 名当 `plan`、把令牌有效期当 `until`、写死 `renew:"off"` 的三个字段。
+- **错误映射**：`01000001` 只有文案点名模型才 404，否则 400 原样返回（1 bit PNG 的「参数错误」不再被误标成模型不存在）。
+- **性能**：历史切分去掉每轮 sort（1000 条 1.60→0.78 ms）；附件只算一次 sha256；4MB 图片重复轮 0 次上传请求（p50 18.1 ms）。基线见 `docs/protocol.md` 十。
+- **文档**：新增 `docs/parity.md`、`docs/reverse/mcloud/{endpoints.json,reconcile.md,captures/}`。
+- 验证：`node --test` 173 项全绿（新增 19 项，含 5 条 400–600 例随机不变量）；`node tools/check.mjs` 全部通过；真实账号经 `auth.loader` 复测文本、流式、非流式、工具三态、视觉两态、PDF/DOCX、图片生成、对话画图、卡片归因、额度、15 个模型。
+- 未复核：倍率（旧表）、套餐等级（网页会员接口调不动）、视频创建字段（只在 Dex 里）。
+
+## 0.1.22 — 2026-12-12
+
+额度判定补上「已用尽 / 无可用额度」两态（`src/usage.mjs` 的 `tokenWindowFromBenefit`）。
+
+- 授予为 0、有已用 → 文字窗口「已用尽」；授予为 0、无已用 → 「无可用额度」。原实现先走余额分支，`granted === 0` 时输出 `balance: 0`，这两行永远不可达。
+- 余额窗口只在没有总量、给了余额时出现；授予为 0 不再进余额分支。
+- `tools/gen-package.mjs` 改为只重写 `package.json` 的 `magpie.icon`，版本号与 `magpie.providers` 等字段取现有清单（原脚本内嵌 0.1.19 的旧清单，跑一次会抹掉 providers 与版本）。
+- 验证：`node --test` 154 项全绿（`tests/usage.test.mjs` 覆盖授予为 0 的两态与 500 组随机不变量）；`node tools/check.mjs` 全部通过。
+
+## 0.1.21 — 2026-12-12
+
+额度卡片按宿主窗口契约重写（`src/usage.mjs` 与 `index.mjs` 的 `usage` 钩子）。
+
+- Token 画条窗口不再给 `display`（宿主不读画条窗口的 `display`），删除 `formatTokens` 文案函数。
+- `readTokenBenefit` 保留缺失字段为 `null`，不再把缺失的 `benefitValue` / `benefitUsed` 写成 0。
+- `used` 只 clamp 下限；超支时百分比可大于 100，不再截断。
+- 有总量时一律画条，`amount` 缺失由 `granted - balance` 反推；总量与已用都缺时给文字窗口「未提供额度数据」。
+- 没有总量、只有剩余时给余额窗口 `{ name, unit, balance, balanceText }`；授予为负给「未设上限」。
+- 新增 `tests/usage.test.mjs`（8 项）。
+
+## 0.1.20 — 2026-12-06
+
+- 修复登录窗口误报「登录窗口没起来：浏览器进程已退出」：Chrome 启动器进程在 3–5 秒后退出不再判定为失败，以调试端口 `DevToolsActivePort` 可用为准。
+- 登录窗关闭判定改为探测调试端口，连续两次不可用才返回「登录窗口被关闭了」。
+- 已实测：Chrome 158 启动 348 ms 后调试端口就绪，启动器 4.6 秒后退出；修复后能正常启动并连上 CDP。
+
 ## 0.1.19 — 2026-12-05
 
 - **历史从 `dialogue` 挪到 `prompt`**：`dialogue` 的字符上限按模型校验，数值等于该模型的 `maxInputLength`（DeepSeek-V4.1-Flash 39500 通过、40000 返回 `10030301`；九天大模型 8555 通过、12034 返回 `10030301`；Qwen3.8-Max 45000 通过）。`prompt` 不参与这个校验：13 个模型在 `prompt` 放 45000 字符时全部正常回答，包括只声明 9000 的九天大模型。`prompt` 也更快：同样 16000 字符，放 `dialogue` 要 13.6 秒，放 `prompt` 要 4.2 秒。
   - 300 轮历史（21463 字）：改动前 15.8 秒、关键事实丢失；改动后 4.1 秒、工具调用带走关键事实。
   - 11000 轮历史（814406 字 prompt）：11.0 秒、工具调用参数正确。
-  - 20 轮以内没有明显收益。两边都是 2 到 3 秒。
+  - 20 轮以内耗时差别在 1 秒内。两边都是 2 到 3 秒。
 - 新增 `buildTurnPayload()`、`buildHistoryText()`、`buildCurrentTurnText()`、`buildPromptText()`。
 - 新增 `historyBudget` 参数，默认 840000。超出预算时保留最近的尾部、丢弃头部，所以最早的对话会丢（13000 轮时第 3 轮的事实被丢弃）。超长重试时一并减半：实测预算 50000 的单轮第一次被拒，减半到 25000 后成功，两轮共 5.7 秒。
 - 当前轮的工具链路仍留在 `dialogue`。最后一条用户消息及其后的工具调用与工具结果不拆开。

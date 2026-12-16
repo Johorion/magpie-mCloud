@@ -13,6 +13,16 @@ export function errorFrame(message, code = "10030301") {
   return `data: ${JSON.stringify({ success: false, code, message })}\n\n`
 }
 
+export function requestIdFromPrompt(requestBody) {
+  const match = /request_id="([^"]+)"/.exec(String(requestBody?.dialogueInput?.prompt || ""))
+  return match ? match[1] : ""
+}
+
+export function toolCallMarker(requestBody, body = '{"name":"read","arguments":{"path":"a"}}', { id } = {}) {
+  const requestId = id === undefined ? requestIdFromPrompt(requestBody) : id
+  return `<tool_call request_id="${requestId}">${body}</tool_call>`
+}
+
 export function readBody(requestObject) {
   return new Promise((resolve) => {
     const receivedChunks = []
@@ -66,6 +76,7 @@ export async function startFakeUpstream(opts = {}) {
   let configGetDown = false
   let rapidUploadEnabled = false
   let uploadDown = false
+  let memberList = opts.members || []
   const server = http.createServer(async (requestObject, responseObject) => {
     if (requestObject.method === "OPTIONS") {
       responseObject.writeHead(204, { "access-control-allow-origin": "*" })
@@ -84,6 +95,10 @@ export async function startFakeUpstream(opts = {}) {
     if (path === "/api/outer/assistant/chat/v2/add") {
       if (chatHandler) return chatHandler(requestJson, requestObject, responseObject)
       return sendSseStream([frame("你"), frame("你好"), frame("你好！"), stopFrame()])
+    }
+    if (requestObject.method === "GET" && path === "/img/red.png") {
+      responseObject.writeHead(200, { "content-type": opts.imageType || "image/png" })
+      return responseObject.end(opts.imageBuffer || Buffer.from("fake-image-bytes"))
     }
     if (path === "/hcy/file/create") {
       if (uploadDown) {
@@ -104,6 +119,12 @@ export async function startFakeUpstream(opts = {}) {
     if (requestObject.method === "PUT" && path.startsWith("/put/")) {
       responseObject.writeHead(200, { "content-type": "text/plain" })
       return responseObject.end("ok")
+    }
+    if (path === "/isbo2/openApi/queryUserBenefits") {
+      responseObject.writeHead(200, { "content-type": "application/json" })
+      return responseObject.end(
+        JSON.stringify({ result: { resultCode: "0", resultDesc: "SUCCESS" }, userSubMemberList: memberList }),
+      )
     }
     if (path === "/isbo2/openApi/queryAvailableBenefitV2") {
       responseObject.writeHead(200, { "content-type": "application/json" })
@@ -186,6 +207,9 @@ export async function startFakeUpstream(opts = {}) {
     },
     setUploadDown: (downFlagValue) => {
       uploadDown = !!downFlagValue
+    },
+    setMembers: (nextMemberList) => {
+      memberList = nextMemberList || []
     },
     uploads: () =>
       recordedRequests.filter(

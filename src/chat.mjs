@@ -1,7 +1,15 @@
 import { UpstreamError, postChat } from "./api.mjs"
 import { DEFAULT_BUDGET, DEFAULT_HISTORY_BUDGET, buildPromptText, buildTurnPayload } from "./prompt.mjs"
-import { OVER_LIMIT_CODE, appendDelta, parseFrame, readSse } from "./protocol.mjs"
-import { TOOL_CALL_REMINDER, createMarkerSplitter, extractToolCalls } from "./tools.mjs"
+import {
+  IMAGE_COMMAND,
+  OVER_LIMIT_CODE,
+  SUB_COMMAND_NAMES,
+  appendDelta,
+  commandLabelOf,
+  parseFrame,
+  readSse,
+} from "./protocol.mjs"
+import { createMarkerSplitter, escapeToolMarkup, extractToolCalls, hasToolMarker, randomRequestId, toolCallReminder } from "./tools.mjs"
 
 const EMPTY_RETRY_DELAYS_MS = [600, 1500]
 
@@ -45,12 +53,32 @@ export async function errorFromResponse(upstreamResponse) {
   })
 }
 
+function cardMessage(cardCopy, command, subCommand) {
+  const label = cardLabelOf(command, subCommand)
+  const header = label ? `【云盘卡片 ${label}】` : "【云盘卡片】"
+  if (cardCopy) return `${header}${cardCopy}`
+  return `${header}上游只返回了卡片指令，没有卡片文案；这类卡片需要在中国移动云盘 App 里操作。`
+}
+
+function cardLabelOf(command, subCommand) {
+  const subName = SUB_COMMAND_NAMES[String(subCommand || "")] || ""
+  if (command && subCommand) return subName ? `${command}/${subCommand}（${subName}）` : `${command}/${subCommand}`
+  return commandLabelOf(command, subCommand) || String(command || "")
+}
+
+function intentionCommandOf(command) {
+  return command && command !== "000" && command !== IMAGE_COMMAND ? command : ""
+}
+
+export const _internal = { cardMessage, intentionCommandOf }
+
 export async function runTurn(opts) {
   const {
     authorization,
     userId,
     messages,
     tools = [],
+    toolsRequired = false,
     system = "",
     thinking = false,
     webSearch = false,
@@ -69,10 +97,11 @@ export async function runTurn(opts) {
   let reminderText = ""
   let emptyRetryCount = 0
   const maxRetry = 2
+  const requestId = randomRequestId()
 
   for (let attempt = 0; ; attempt++) {
     const { historyText, dialogueText } = buildTurnPayload(messages, { historyBudget, turnBudget: budget })
-    const promptText = buildPromptText({ system, tools, historyText, reminderText })
+    const promptText = buildPromptText({ system, tools, required: toolsRequired, historyText, reminderText, requestId })
     const { res: upstreamResponse } = await postChat({
       authorization,
       userId,
@@ -102,9 +131,15 @@ export async function runTurn(opts) {
     let error = ""
     let code = ""
     let model = ""
+    let resolvedSessionId = sessionId
     let emitted = false
     let card = false
-    let nonAnswerCommand = ""
+    let cardCopy = ""
+    let command = ""
+    let subCommand = ""
+    let resultType = 0
+    let holdBody = false
+    const images = []
     let heldOutput = ""
 
     const flushHeldOutput = () => {
@@ -122,8 +157,18 @@ export async function runTurn(opts) {
         code = frame.code || ""
       }
       if (frame.model) model = frame.model
-      if (frame.card) card = true
-      if (frame.outputCommand && frame.outputCommand !== "000") nonAnswerCommand = frame.outputCommand
+      if (frame.sessionId) resolvedSessionId = frame.sessionId
+      if (frame.command) command = frame.command
+      if (frame.subCommand) subCommand = frame.subCommand
+      if (frame.resultType) resultType = frame.resultType
+      if (frame.command === IMAGE_COMMAND) holdBody = true
+      if (frame.card) {
+        card = true
+        if (frame.cardCopy) cardCopy = frame.cardCopy
+      }
+      for (const imageEntry of frame.images || []) {
+        if (!images.some((existingImage) => existingImage.url === imageEntry.url)) images.push(imageEntry)
+      }
       if (frame.reasoning && !error) {
         reasoning = appendDelta(reasoning, frame.reasoning)
         onReasoning(frame.reasoning)
@@ -132,12 +177,12 @@ export async function runTurn(opts) {
         accumulatedText = appendDelta(accumulatedText, frame.text)
         const deltaText = splitter.push(accumulatedText)
         if (deltaText) {
-          if (!holdsToolOutput) {
+          if (!holdsToolOutput && !holdBody) {
             emitted = true
             onDelta(deltaText)
           } else {
             heldOutput += deltaText
-            if (heldOutput.length >= HELD_OUTPUT_LIMIT) flushHeldOutput()
+            if (!holdBody && heldOutput.length >= HELD_OUTPUT_LIMIT) flushHeldOutput()
           }
         }
       }
@@ -152,66 +197,93 @@ export async function runTurn(opts) {
     const flushedTail = splitter.flush()
     if (flushedTail) heldOutput += flushedTail
 
-    const fullResponseText = splitter.text
-    const { calls, text, rejected } = extractToolCalls(fullResponseText, tools)
+    const bodyText = splitter.text
+    const { calls, text, rejected } = extractToolCalls(bodyText, tools, { requestId })
+    const commandLabel = command ? commandLabelOf(command, subCommand) : ""
+    const intentionCommand = intentionCommandOf(command)
+    const isImageTurn = command === IMAGE_COMMAND || resultType === 4
     const heldLooksBroken = BROKEN_MARKUP_PATTERN.test(heldOutput)
     const needsReminder =
       !error &&
       tools.length > 0 &&
+      !isImageTurn &&
       calls.length === 0 &&
       rejected.length === 0 &&
       !reminderUsed &&
       !emitted &&
       !card &&
-      !nonAnswerCommand &&
+      !intentionCommand &&
       !reasoning.trim() &&
       (heldOutput === "" || heldLooksBroken || !text.trim())
 
     if (!error && tools.length > 0 && rejected.length > 0 && !reminderUsed) {
       reminderUsed = true
-      reminderText = `上一轮工具调用被拒绝：${rejected.join("；")}。请修正参数后只输出一次合法的 <tool_call> 标记。`
+      reminderText = `上一轮工具调用被拒绝：${escapeToolMarkup(rejected.join("；"))}。请修正参数后只输出一次带 request_id="${requestId}" 的 <tool_call request_id="${requestId}"> 标记。`
       continue
     }
 
     if (needsReminder) {
       reminderUsed = true
-      reminderText = TOOL_CALL_REMINDER
+      reminderText = toolCallReminder(requestId)
       continue
     }
 
-    if (!error && !card && !nonAnswerCommand && !emitted && !text.trim() && calls.length === 0 && rejected.length === 0 && !reasoning.trim() && emptyRetryCount < 1) {
+    if (
+      !error &&
+      !card &&
+      !intentionCommand &&
+      !holdBody &&
+      images.length === 0 &&
+      !emitted &&
+      !text.trim() &&
+      calls.length === 0 &&
+      rejected.length === 0 &&
+      !reasoning.trim() &&
+      emptyRetryCount < 1
+    ) {
       emptyRetryCount++
       await sleepBeforeEmptyRetry(emptyRetryCount)
       continue
     }
 
-    if (holdsToolOutput) flushHeldOutput()
+    if (holdsToolOutput && !holdBody) flushHeldOutput()
 
     let finalError = error
-    if (!finalError && card && !text.trim() && calls.length === 0) {
-      finalError = "上游返回功能推荐卡片，没有回答正文"
-    }
-    if (!finalError && nonAnswerCommand && !text.trim() && calls.length === 0) {
-      finalError = `上游返回非回答指令（${nonAnswerCommand}），没有正文`
-    }
+    let cardText = ""
     if (!finalError && rejected.length > 0) {
       finalError = `工具调用被拒绝：${rejected.join("；")}`
     }
-    if (!finalError && !text.trim() && calls.length === 0) {
-      finalError = reasoning.trim()
-        ? "上游只返回了思考内容，没有回答正文"
-        : "上游没有返回正文"
+    if (!finalError && !text.trim() && calls.length === 0 && images.length === 0) {
+      if (holdBody) {
+        finalError = `上游返回文生图指令（${commandLabel || IMAGE_COMMAND}），但没有给出可用的提示词`
+      } else if (card) {
+        cardText = cardMessage(cardCopy, command, subCommand)
+      } else if (stripToolMarkers && hasToolMarker(bodyText)) {
+        finalError = "tool_choice=none：上游返回了工具调用标记，插件已按 none 移除，没有可显示的正文"
+      } else if (reasoning.trim()) {
+        finalError = "上游只返回了思考内容，没有回答正文"
+      } else {
+        finalError = "上游没有返回正文"
+      }
     }
 
     return {
-      text,
+      text: finalError ? text : text.trim() ? text : cardText,
+      emitted,
       reasoning,
       toolCalls: finalError ? [] : calls,
+      images,
+      command,
+      subCommand,
+      commandLabel,
+      intentionCommand,
+      resultType,
       model,
-      error: finalError,
+      sessionId: resolvedSessionId,
+      error: finalError || "",
       code: finalError ? code : "",
-      card: card && !text.trim(),
-      nonAnswerCommand,
+      card,
+      cardCopy,
       rejected,
       budget,
       historyBudget,

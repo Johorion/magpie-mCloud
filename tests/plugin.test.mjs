@@ -4,10 +4,12 @@ import path from "node:path"
 import test, { after } from "node:test"
 import { fileURLToPath } from "node:url"
 
-import { basicToken, frame, startFakeUpstream, stopFrame } from "./helpers/fake-upstream.mjs"
+import { basicToken, frame, startFakeUpstream, stopFrame, toolCallMarker } from "./helpers/fake-upstream.mjs"
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), "..")
 const TOKEN = basicToken({ phone: "13800138000", secret: "plugin0001" })
+const PNG_BASE64 =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
 
 const fakeUpstream = await startFakeUpstream()
 after(() => {
@@ -16,6 +18,7 @@ after(() => {
 process.env.MCLOUD_AI_BASE = fakeUpstream.url
 process.env.MCLOUD_USER_BASE = fakeUpstream.url
 process.env.MCLOUD_BENEFIT_BASE = fakeUpstream.url
+process.env.MCLOUD_PERSONAL_BASE = fakeUpstream.url
 
 const { LingxiPlugin } = await import("../index.mjs")
 const hooks = await LingxiPlugin({})
@@ -37,74 +40,121 @@ test("config：provider 注册正确，未登录也有模型", () => {
   assert.ok(modelIds.includes("huoshan_deepseek_v4_1_flash"))
   const modelEntry = providerDeclaration.models["huoshan_deepseek_v4_1_flash"]
   assert.equal(modelEntry.capabilities.toolcall, true, "工具调用是本插件模拟的，但对外确实可用")
-  assert.ok(modelEntry.variants.high)
-  assert.deepEqual(modelEntry.limit, { context: 0, output: 0 }, "上游长度是动态额度，不填假数字")
+  assert.equal(providerDeclaration.models["huoshan_glm_5_3"].capabilities.toolcall, false, "GLM-5.3 实测不按标记调用")
+  assert.equal(providerDeclaration.models["jiutian"].capabilities.toolcall, false, "九天实测带工具提示返回空正文")
+  assert.equal(modelEntry.variants, undefined, "上游只有布尔思考开关，没有档位")
+  assert.deepEqual(modelEntry.limit, { context: 40000, output: 32768 }, "上下文取 maxInputLength，输出取实测下界")
 })
 
-test("auth：只有浏览器登录、图标、并发上限、没有插件开关", () => {
+test("auth：浏览器登录 + 粘贴令牌、图标、并发上限、没有插件开关", () => {
   assert.equal(hooks.auth.provider, "mcloud")
   assert.match(hooks.auth.icon, /^data:image\//)
   assert.equal(hooks.auth.maxConcurrency, 20, "实测 20 并发都正常，默认取 20")
   assert.equal(hooks.auth.refresh, undefined, "没有续期通路就不要给钩子")
 
-  const oauthMethod = hooks.auth.methods.find((methodEntry) => methodEntry.type === "oauth")
-  assert.ok(oauthMethod, "必须有浏览器登录")
-  assert.equal(hooks.auth.methods.length, 1, "只留浏览器登录")
+  assert.equal(hooks.auth.methods.length, 2, "浏览器登录在前、粘贴令牌在后")
   assert.equal(hooks.auth.methods[0].type, "oauth")
-  assert.ok(typeof oauthMethod.authorize === "function")
+  assert.equal(hooks.auth.methods[0].label, "浏览器登录")
+  assert.equal(hooks.auth.methods[1].type, "oauth")
+  assert.equal(hooks.auth.methods[1].label, "粘贴令牌")
+  assert.ok(typeof hooks.auth.methods[0].authorize === "function")
+  assert.ok(typeof hooks.auth.methods[1].authorize === "function")
 
   assert.equal(hooks.auth.options, undefined, "联网搜索固定开、深度思考按模型能力，不再给插件开关")
 })
 
-test("浏览器登录：被 MCLOUD_DISABLE_CDP 关掉 → 说明是开关问题，不是没浏览器", async () => {
+test("浏览器登录：被 MCLOUD_DISABLE_CDP 关掉 → 给可复制的登录地址与粘贴路径", async () => {
   const savedDisableCdp = process.env.MCLOUD_DISABLE_CDP
   process.env.MCLOUD_DISABLE_CDP = "1"
   try {
-    const oauthMethod = hooks.auth.methods.find((methodEntry) => methodEntry.type === "oauth")
+    const oauthMethod = hooks.auth.methods.find((methodEntry) => methodEntry.label === "浏览器登录")
     const authorizationStart = await oauthMethod.authorize()
     assert.equal(authorizationStart.opened, true, "没有窗口可开，直接说明情况")
+    assert.equal(authorizationStart.method, "code", "无浏览器时走粘贴回调")
+    assert.match(authorizationStart.url, /^https:\/\/yun\.139\.com\//)
     assert.match(authorizationStart.instructions, /MCLOUD_DISABLE_CDP/)
-    const callbackResult = await authorizationStart.callback()
+    assert.match(authorizationStart.instructions, /yun\.139\.com/)
+    assert.match(authorizationStart.instructions, /MCloudVM/)
+    const callbackResult = await authorizationStart.callback("这不是令牌")
     assert.equal(callbackResult.type, "failed")
-    assert.match(callbackResult.error, /MCLOUD_DISABLE_CDP/)
+    assert.match(callbackResult.error, /认不出/)
   } finally {
     if (savedDisableCdp === undefined) delete process.env.MCLOUD_DISABLE_CDP
     else process.env.MCLOUD_DISABLE_CDP = savedDisableCdp
   }
 })
 
+test("粘贴令牌：登录方法能校验并返回 oauth 形状", async () => {
+  const pasteMethod = hooks.auth.methods.find((methodEntry) => methodEntry.label === "粘贴令牌")
+  const authorizationStart = await pasteMethod.authorize()
+  assert.equal(authorizationStart.method, "code")
+  assert.match(authorizationStart.instructions, /Basic/)
+  const successResult = await authorizationStart.callback(TOKEN)
+  assert.equal(successResult.type, "success")
+  assert.equal(successResult.access, TOKEN)
+  assert.equal(successResult.accountId, "138****8000")
+  assert.equal(successResult.uid, "u-test-1")
+  assert.equal(successResult.refresh, "", "oauth 形状，宿主才保存账号名与 uid")
+})
+
 test("models：登录后从 agent/list 与 config/get 拿清单、上下文与倍率", async () => {
   const models = await hooks.provider.models(undefined, { auth: { type: "api", key: TOKEN } })
   assert.ok(models["huoshan_deepseek_v4_1_flash"])
   assert.equal(models["huoshan_deepseek_v4_1_flash"].name, "DeepSeek-V4.1-Flash", "展示名用上游 description")
-  assert.deepEqual(models["huoshan_deepseek_v4_1_flash"].variants, {}, "enableSetThinking:false 的模型不挂档位")
+  assert.equal(models["huoshan_deepseek_v4_1_flash"].variants, undefined, "enableSetThinking:false 的模型不挂档位")
   assert.equal(models["huoshan_deepseek_v4_1_flash"].rate, 0.8, "tokenRatio 要映射到倍率")
   assert.equal(models["huoshan_deepseek_v4_1_flash"].limit.context, 40000, "maxInputLength 要映射到上下文")
+  assert.equal(models["huoshan_deepseek_v4_1_flash"].limit.output, 32768, "输出上限取实测下界")
   assert.equal(models["blian_qwen38_max"].limit.context, 800000)
-  assert.equal(models["blian_qwen38_max"].rate, 1.5, "tokenRatio 为空时用静态倍率")
-  assert.ok(models["blian_qwen38_max"].variants.high, "支持思考的模型要挂")
+  assert.equal(models["blian_qwen38_max"].rate, undefined, "tokenRatio 为空时不写倍率，不沿用旧表")
+  assert.equal(models["blian_qwen38_max"].variants, undefined)
+  assert.ok(!("happyhorse-1.1-r2v" in models), "不发明上游目录外的模型 id")
+  assert.ok(!("moma_kimi_k3_1_pro" in models), "账号白名单外的模型不列")
 })
 
 test("models：没有令牌时退回兜底表（别显示 0 models）", async () => {
   const models = await hooks.provider.models(undefined, { auth: undefined })
   assert.ok(Object.keys(models).length >= 10)
-  assert.equal(models["huoshan_glm_5_3"].rate, 3.5)
-  assert.equal(models["blian_qwen38_flash"].rate, 0.18)
+  assert.equal(models["huoshan_glm_5_3"].rate, undefined, "没有 tokenRatio 就没有 rate")
+  assert.equal(models["blian_qwen38_flash"].rate, undefined)
+  assert.equal(models["Seedream-5.0-flash-image"].id, "Seedream-5.0-flash-image")
+  assert.equal(models["Seedream-5.0-flash-image"].api.id, "Seedream-5.0-flash")
+  assert.equal(models["Seedream-5.0-flash-image"].name, "Seedream-5.0-flash")
+  assert.equal(models["Seedream-5.0-flash-image"].capabilities.output.image, true)
+  assert.equal(models["Seedream-5.0-flash-image"].capabilities.output.text, false)
+  assert.equal(models["Seedream-5.0-flash-image"].limit, undefined, "图像模型宿主不读 limit")
+  assert.equal(models["Wan2.7-Image"].api.id, "Wan2.7-Image")
 })
 
-test("usage：读真额度（60万授予 / 10万已用 → 剩余 50万），卡片只留 Token + 有效期", async () => {
+test("usage：读真额度（60万授予 / 10万已用 → 剩余 50万），卡片只留 Token 窗口", async () => {
   const card = await hooks.auth.usage(async () => ({ type: "api", key: TOKEN }))
   assert.equal(card.user, "138****8000")
-  assert.equal(card.renew, "off")
+  assert.equal(card.plan, undefined, "上游没有套餐字段，不拿 provider 名冒充")
+  assert.equal(card.until, undefined, "令牌有效期不是套餐到期时间")
+  assert.equal(card.renew, undefined, "没有续期通路就不写续费状态")
   const tokenWindow = card.windows.find((usageWindow) => usageWindow.name === "Token")
   assert.ok(tokenWindow, "应该有额度窗口")
   assert.equal(tokenWindow.used, 16.67, "used 是百分比，宿主按 0-100 画进度条")
+  assert.equal(tokenWindow.marker, 16.67, "used > 0 时给已用量刻度线")
   assert.equal(tokenWindow.amount, 100000, "绝对已用量放 amount")
   assert.equal(tokenWindow.limit, 600000)
   assert.equal(tokenWindow.unit, "Token")
-  assert.equal(tokenWindow.display, "剩余 50万", "文案要短：不再拼「本月已用」")
+  assert.equal(tokenWindow.display, undefined, "画条窗口不给 display，宿主不读")
+  assert.equal(tokenWindow.balance, undefined, "有总量时不写余额窗口字段")
   assert.equal(card.windows.length, 1, "不要再塞一条「令牌有效期」窗口（同一件事说三遍）")
   assert.equal(tokenWindow.resetsAt, undefined, "限额不是「重置」，别让 magpie 渲染成 30 天后重置")
+})
+
+test("usage：queryUserBenefits 有会员等级时写 plan，空列表不写", async () => {
+  fakeUpstream.setMembers([{ memberLevel: 3, memberLvName: "黄金会员", chargingPolicyList: [{ prodName: "黄金会员" }] }])
+  try {
+    const card = await hooks.auth.usage(async () => ({ type: "api", key: TOKEN }))
+    assert.equal(card.plan, "黄金会员")
+  } finally {
+    fakeUpstream.setMembers([])
+  }
+  const plainCard = await hooks.auth.usage(async () => ({ type: "api", key: TOKEN }))
+  assert.equal(plainCard.plan, undefined, "没有会员就不编 plan")
 })
 
 test("端到端：非流式请求 → OpenAI 形状的回答", async () => {
@@ -180,9 +230,9 @@ test("未知模型直接 404，不落到默认模型", async () => {
 })
 
 test("端到端：工具轮 → 标准 tool_calls + finish_reason", async () => {
-  fakeUpstream.setChatHandler((_requestBody, _requestObject, responseObject) => {
+  fakeUpstream.setChatHandler((requestBody, _requestObject, responseObject) => {
     responseObject.writeHead(200, { "content-type": "text/event-stream" })
-    responseObject.write(frame('<tool_call>{"name":"read","arguments":{"path":"a.txt"}}</tool_call>'))
+    responseObject.write(frame(toolCallMarker(requestBody, '{"name":"read","arguments":{"path":"a.txt"}}')))
     responseObject.write(stopFrame())
     responseObject.end()
   })
@@ -275,7 +325,7 @@ test("端到端：不支持的端点 → 501", async () => {
 
 test("package.json：入口、清单、图标与代码里那份一致", () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"))
-  assert.equal(pkg.name, "@Johorion/magpie-mcloud")
+  assert.equal(pkg.name, "@johorion/magpie-mcloud")
   assert.equal(pkg.type, "module")
   assert.equal(pkg.main, "./index.mjs")
   assert.ok(pkg.files.includes("index.mjs"))
@@ -379,6 +429,87 @@ test("images/generations 的 n=1 不再返回两张图", async () => {
   assert.equal(responseBody.data.length, 1)
 })
 
+test("images/generations：生成后立即下载，返回 b64_json 不依赖签名 URL", async () => {
+  fakeUpstream.setChatHandler((_requestBody, _requestObject, responseObject) => {
+    responseObject.writeHead(200, { "content-type": "text/event-stream" })
+    responseObject.write(
+      `data: ${JSON.stringify({
+        success: true,
+        data: {
+          flowResult: {
+            fileList: [{ fileId: "f1", category: "image", content: `${fakeUpstream.url}/img/red.png` }],
+          },
+        },
+      })}\n\n`,
+    )
+    responseObject.end()
+  })
+  const freshToken = basicToken({ phone: "13500135005", secret: "imageb64_01" })
+  const loader = await loaderFor(freshToken)
+  const fetchResponse = await loader.fetch(`${loader.baseURL}/images/generations`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ prompt: "画一只猫", n: 1 }),
+  })
+  assert.equal(fetchResponse.status, 200)
+  const responseBody = await fetchResponse.json()
+  assert.equal(responseBody.data.length, 1)
+  assert.ok(responseBody.data[0].b64_json, "必须给 b64_json")
+  assert.equal(Buffer.from(responseBody.data[0].b64_json, "base64").toString(), "fake-image-bytes")
+  assert.equal(responseBody.data[0].url, undefined, "不再给会过期的签名 URL")
+})
+
+test("images/generations：目录别名与真实上游 id 都解析，回复真实模型名", async () => {
+  fakeUpstream.setChatHandler((_requestBody, _requestObject, responseObject) => {
+    responseObject.writeHead(200, { "content-type": "text/event-stream" })
+    responseObject.write(
+      `data: ${JSON.stringify({
+        success: true,
+        data: {
+          flowResult: {
+            fileList: [{ fileId: "f1", category: "image", content: `${fakeUpstream.url}/img/red.png` }],
+          },
+        },
+      })}\n\n`,
+    )
+    responseObject.end()
+  })
+  const loader = await loaderFor(basicToken({ phone: "13500135009", secret: "imagealias1" }))
+  for (const requestedModel of ["Seedream-5.0-flash-image", "mcloud/Seedream-5.0-flash-image", "Seedream-5.0-flash"]) {
+    const fetchResponse = await loader.fetch(`${loader.baseURL}/images/generations`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: requestedModel, prompt: "画一只猫", n: 1 }),
+    })
+    assert.equal(fetchResponse.status, 200, requestedModel)
+    const responseBody = await fetchResponse.json()
+    assert.equal(responseBody.model, "Seedream-5.0-flash", requestedModel)
+    assert.equal(responseBody.data.length, 1)
+  }
+})
+
+test("模型能力：input/output 都显式写全五键；fromAccountConfig 与兜底表生图别名一致", async () => {
+  const models = await hooks.provider.models(undefined, { auth: undefined })
+  for (const model of Object.values(models)) {
+    assert.deepEqual(Object.keys(model.capabilities.input).sort(), ["audio", "image", "pdf", "text", "video"])
+    assert.deepEqual(Object.keys(model.capabilities.output).sort(), ["audio", "image", "pdf", "text", "video"])
+  }
+  const { fromAccountConfig, fallbackModels } = await import("../src/models.mjs")
+  const liveModels = fromAccountConfig({
+    models: [
+      { code: "Seedream-5.0-flash", name: "Seedream-5.0-flash", kind: "image" },
+      { code: "Wan2.7-Image", name: "Wan2.7-Image", kind: "image" },
+      { code: "chat-x", name: "Chat X", kind: "chat" },
+    ],
+  })
+  assert.ok(liveModels["Seedream-5.0-flash-image"])
+  assert.equal(liveModels["Seedream-5.0-flash-image"].api.id, "Seedream-5.0-flash")
+  assert.equal(liveModels["Wan2.7-Image"].api.id, "Wan2.7-Image")
+  assert.equal(liveModels["chat-x"].capabilities.output.image, false)
+  assert.ok(fallbackModels()["Seedream-5.0-flash-image"])
+  assert.equal(fallbackModels()["Seedream-5.0-flash"], undefined)
+})
+
 test("长工具结果使用账号上下文预算，不再固定 14000 截断任务", async () => {
   fakeUpstream.setChatHandler((_requestBody, _requestObject, responseObject) => {
     responseObject.writeHead(200, { "content-type": "text/event-stream" })
@@ -409,7 +540,7 @@ test("长工具结果使用账号上下文预算，不再固定 14000 截断任�
   assert.match(dialogueText, /内容已截断/)
 })
 
-test("流式：卡片输出返回 error 帧，不再空正文 + stop", async () => {
+test("流式：卡片输出作为正文文本返回，不是 error 帧", async () => {
   fakeUpstream.setChatHandler((_requestBody, _requestObject, responseObject) => {
     responseObject.writeHead(200, { "content-type": "text/event-stream" })
     responseObject.write(
@@ -431,12 +562,308 @@ test("流式：卡片输出返回 error 帧，不再空正文 + stop", async () 
     body: JSON.stringify({ model: "huoshan_deepseek_v4_1_flash", stream: true, messages: [{ role: "user", content: "hi" }] }),
   })
   const rawText = await fetchResponse.text()
-  assert.match(rawText, /功能推荐卡片/)
+  assert.match(rawText, /云盘卡片 036（文本指令）/)
   const sseEvents = rawText
     .split("\n\n")
     .filter((sseLine) => sseLine.startsWith("data: ") && !sseLine.includes("[DONE]"))
     .map((sseLine) => JSON.parse(sseLine.slice(6)))
-  assert.ok(sseEvents.some((sseEvent) => sseEvent.error))
+  assert.ok(!sseEvents.some((sseEvent) => sseEvent.error), "卡片不再是错误")
   const finishReason = sseEvents.map((sseEvent) => sseEvent.choices?.[0]?.finish_reason).filter(Boolean).at(-1)
-  assert.notEqual(finishReason, "stop")
+  assert.equal(finishReason, "stop", "卡片作为正常回答结束")
+  const streamedText = sseEvents.map((sseEvent) => sseEvent.choices?.[0]?.delta?.content || "").join("")
+  assert.match(streamedText, /【云盘卡片 036（文本指令）】/)
+})
+
+test("视觉：公网图片 URL 会被下载并上传，不再只发 [图片] 文本", async () => {
+  fakeUpstream.setUploadRapid(false)
+  fakeUpstream.setChatHandler((_requestBody, _requestObject, responseObject) => {
+    responseObject.writeHead(200, { "content-type": "text/event-stream" })
+    responseObject.write(frame("红色", { finishReason: "stop" }))
+    responseObject.end()
+  })
+  const loader = await loaderFor(basicToken({ secret: "visionUrl001" }))
+  const responseObject = await loader.fetch(`${loader.baseURL}/chat/completions`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      model: "huoshan_deepseek_v4_1_flash",
+      stream: false,
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "这是什么颜色" },
+            { type: "image_url", image_url: { url: `${fakeUpstream.url}/img/red.png` } },
+          ],
+        },
+      ],
+    }),
+  })
+  assert.equal(responseObject.status, 200)
+  const chatRequest = fakeUpstream.chats().at(-1).body
+  assert.ok(chatRequest.dialogueInput.attachment, "外链图片也要挂 attachment")
+  assert.deepEqual(chatRequest.dialogueInput.attachment.attachmentTypeList, [3])
+  assert.match(chatRequest.dialogueInput.attachment.fileList[0].name, /^ai_[0-9a-f]{12}\.png$/)
+})
+
+test("视觉：同一张 data URI 图片第二次请求不再上传（缓存）", async () => {
+  fakeUpstream.setUploadRapid(false)
+  fakeUpstream.setChatHandler((_requestBody, _requestObject, responseObject) => {
+    responseObject.writeHead(200, { "content-type": "text/event-stream" })
+    responseObject.write(frame("红色", { finishReason: "stop" }))
+    responseObject.end()
+  })
+  const loader = await loaderFor(basicToken({ secret: "visionCache1" }))
+  const requestBody = JSON.stringify({
+    model: "huoshan_deepseek_v4_1_flash",
+    stream: false,
+    messages: [
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "这是什么颜色" },
+          { type: "image_url", image_url: { url: "data:image/png;base64," + PNG_BASE64 } },
+        ],
+      },
+    ],
+  })
+  await loader.fetch(`${loader.baseURL}/chat/completions`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: requestBody,
+  })
+  const uploadCountAfterFirst = fakeUpstream.uploads().length
+  await loader.fetch(`${loader.baseURL}/chat/completions`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: requestBody,
+  })
+  assert.equal(fakeUpstream.uploads().length, uploadCountAfterFirst, "同内容第二次不该再上传")
+})
+
+test("视觉：同一轮里重复的图片只挂一次", async () => {
+  fakeUpstream.setUploadRapid(true)
+  fakeUpstream.setChatHandler((_requestBody, _requestObject, responseObject) => {
+    responseObject.writeHead(200, { "content-type": "text/event-stream" })
+    responseObject.write(frame("两处一样", { finishReason: "stop" }))
+    responseObject.end()
+  })
+  const imageDataUrl = "data:image/png;base64," + PNG_BASE64
+  const loader = await loaderFor(basicToken({ secret: "visionDup001" }))
+  await loader.fetch(`${loader.baseURL}/chat/completions`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      model: "huoshan_deepseek_v4_1_flash",
+      stream: false,
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "两张一样吗" },
+            { type: "image_url", image_url: { url: imageDataUrl } },
+            { type: "image_url", image_url: { url: imageDataUrl } },
+          ],
+        },
+      ],
+    }),
+  })
+  const chatRequest = fakeUpstream.chats().at(-1).body
+  assert.equal(chatRequest.dialogueInput.attachment.fileList.length, 1)
+})
+
+test("工具结果图片迁移：tool 结果里的图片移到 user 消息并挂 attachment", async () => {
+  fakeUpstream.setUploadRapid(false)
+  fakeUpstream.setChatHandler((_requestBody, _requestObject, responseObject) => {
+    responseObject.writeHead(200, { "content-type": "text/event-stream" })
+    responseObject.write(frame("看到了", { finishReason: "stop" }))
+    responseObject.end()
+  })
+  const loader = await loaderFor(basicToken({ secret: "toolImage001" }))
+  const responseObject = await loader.fetch(`${loader.baseURL}/chat/completions`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      model: "huoshan_deepseek_v4_1_flash",
+      stream: false,
+      messages: [
+        { role: "user", content: "看截图" },
+        { role: "assistant", content: null, tool_calls: [{ id: "c1", type: "function", function: { name: "shot", arguments: "{}" } }] },
+        {
+          role: "tool",
+          tool_call_id: "c1",
+          name: "shot",
+          content: [
+            { type: "text", text: "截图结果说明" },
+            { type: "image_url", image_url: { url: "data:image/png;base64," + PNG_BASE64 } },
+          ],
+        },
+      ],
+    }),
+  })
+  assert.equal(responseObject.status, 200)
+  const chatRequest = fakeUpstream.chats().at(-1).body
+  assert.match(chatRequest.dialogueInput.dialogue, /截图结果说明/)
+  assert.match(chatRequest.dialogueInput.dialogue, /工具结果附带的图片/)
+  assert.ok(chatRequest.dialogueInput.attachment, "工具结果图片要挂 attachment")
+  assert.equal(chatRequest.dialogueInput.attachment.fileList.length, 1)
+})
+
+test("tool_choice 指定函数：只把该函数写进工具清单，并标必调", async () => {
+  fakeUpstream.setChatHandler((requestBody, _requestObject, responseObject) => {
+    responseObject.writeHead(200, { "content-type": "text/event-stream" })
+    responseObject.write(frame(toolCallMarker(requestBody, '{"name":"read","arguments":{"path":"a"}}')))
+    responseObject.write(stopFrame())
+    responseObject.end()
+  })
+  const loader = await loaderFor(basicToken({ secret: "toolChoice01" }))
+  const responseObject = await loader.fetch(`${loader.baseURL}/chat/completions`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      model: "huoshan_deepseek_v4_1_flash",
+      stream: false,
+      tool_choice: { type: "function", function: { name: "read" } },
+      tools: [
+        {
+          type: "function",
+          function: { name: "read", description: "读文件", parameters: { type: "object", properties: {} } },
+        },
+        {
+          type: "function",
+          function: { name: "write", description: "写文件", parameters: { type: "object", properties: {} } },
+        },
+      ],
+      messages: [{ role: "user", content: "读 a" }],
+    }),
+  })
+  assert.equal(responseObject.status, 200)
+  const promptText = String(fakeUpstream.chats().at(-1).body.dialogueInput.prompt)
+  assert.match(promptText, /- read：读文件/)
+  assert.ok(!promptText.includes("- write：写文件"), "没被指定的函数不该出现在清单里")
+  assert.match(promptText, /本轮必须调用工具/)
+})
+
+test("视觉：图片 URL 下载失败 → 400，带下载失败原文", async () => {
+  const loader = await loaderFor(basicToken({ secret: "vision40401" }))
+  const responseObject = await loader.fetch(`${loader.baseURL}/chat/completions`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      model: "huoshan_deepseek_v4_1_flash",
+      stream: false,
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "这是什么" },
+            { type: "image_url", image_url: { url: `${fakeUpstream.url}/img/missing.png` } },
+          ],
+        },
+      ],
+    }),
+  })
+  assert.equal(responseObject.status, 400)
+  const errorBody = await responseObject.json()
+  assert.equal(errorBody.error.code, "invalid_request")
+  assert.match(errorBody.error.message, /附件下载失败/)
+})
+
+test("chat 里要求画图：上游回 002 → 插件自动走图片生成并回图片 markdown", async () => {
+  fakeUpstream.setChatHandler((requestBody, _requestObject, responseObject) => {
+    responseObject.writeHead(200, { "content-type": "text/event-stream" })
+    if (requestBody?.dialogueInput?.command?.command === "002") {
+      responseObject.write(
+        `data: ${JSON.stringify({
+          success: true,
+          data: {
+            sessionId: "s-img",
+            flowResult: {
+              outContent: "",
+              resultType: 4,
+              finishReason: "stop",
+              fileList: [{ fileId: "f9", name: "cat.jpg", category: "image", content: "https://example.test/cat.jpg" }],
+            },
+          },
+        })}\n\n`,
+      )
+      responseObject.end()
+      return
+    }
+    responseObject.write(
+      `data: ${JSON.stringify({
+        success: true,
+        data: {
+          flowResult: { outContent: "写实风格，一只橘猫在雪地里", finishReason: "processing" },
+          outputCommand: { command: "002" },
+        },
+      })}\n\n`,
+    )
+    responseObject.write(stopFrame())
+    responseObject.end()
+  })
+  const loader = await loaderFor(basicToken({ secret: "drawFlow001" }))
+  const responseObject = await loader.fetch(`${loader.baseURL}/chat/completions`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      model: "huoshan_deepseek_v4_1_flash",
+      stream: false,
+      messages: [{ role: "user", content: "帮我画一张雪地里的橘猫" }],
+    }),
+  })
+  assert.equal(responseObject.status, 200)
+  const responseBody = await responseObject.json()
+  assert.equal(responseBody.choices[0].message.content, "![图片](https://example.test/cat.jpg)")
+  const imageRequest = fakeUpstream.chats().at(-1).body
+  assert.equal(imageRequest.dialogueInput.command.command, "002")
+  assert.equal(imageRequest.dialogueInput.dialogue, "写实风格，一只橘猫在雪地里")
+})
+
+test("chat 里要求画图（流式）：润色文案不流出去，只流图片 markdown", async () => {
+  fakeUpstream.setChatHandler((requestBody, _requestObject, responseObject) => {
+    responseObject.writeHead(200, { "content-type": "text/event-stream" })
+    if (requestBody?.dialogueInput?.command?.command === "002") {
+      responseObject.write(
+        `data: ${JSON.stringify({
+          success: true,
+          data: {
+            flowResult: {
+              outContent: "",
+              resultType: 4,
+              finishReason: "stop",
+              fileList: [{ fileId: "f8", category: "image", content: "https://example.test/dog.jpg" }],
+            },
+          },
+        })}\n\n`,
+      )
+      responseObject.end()
+      return
+    }
+    responseObject.write(
+      `data: ${JSON.stringify({
+        success: true,
+        data: { flowResult: { outContent: "一只柴犬", finishReason: "processing" }, outputCommand: { command: "002" } },
+      })}\n\n`,
+    )
+    responseObject.write(stopFrame())
+    responseObject.end()
+  })
+  const loader = await loaderFor(basicToken({ secret: "drawFlow002" }))
+  const responseObject = await loader.fetch(`${loader.baseURL}/chat/completions`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      model: "huoshan_deepseek_v4_1_flash",
+      stream: true,
+      messages: [{ role: "user", content: "画一只柴犬" }],
+    }),
+  })
+  const rawText = await responseObject.text()
+  const sseEvents = rawText
+    .split("\n\n")
+    .filter((sseLine) => sseLine.startsWith("data: ") && !sseLine.includes("[DONE]"))
+    .map((sseLine) => JSON.parse(sseLine.slice(6)))
+  const streamedText = sseEvents.map((sseEvent) => sseEvent.choices?.[0]?.delta?.content || "").join("")
+  assert.equal(streamedText, "![图片](https://example.test/dog.jpg)")
 })
