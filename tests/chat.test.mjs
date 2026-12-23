@@ -547,3 +547,201 @@ test("多个工具调用里有一个未知工具：回灌一次，仍失败就�
   assert.match(turnResult.error, /rm_rf/)
   assert.equal(turnResult.toolCalls.length, 0, "有拒绝项时不返回部分工具调用")
 })
+
+test("已流式输出正文后工具调用被拒：不再重试，正文只出现一次", async () => {
+  const toolDeclarations = [
+    {
+      type: "function",
+      function: {
+        name: "read",
+        description: "读文件",
+        parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+      },
+    },
+  ]
+  let requestCount = 0
+  const bodyText = "已经流式输出的正文".repeat(15)
+  sse((requestBody, _requestObject, responseObject) => {
+    requestCount++
+    responseObject.write(frame(bodyText))
+    responseObject.write(frame(toolCallMarker(requestBody, '{"name":"read","arguments":{"path":"a"}}', { id: "wrong-request-id" })))
+    responseObject.write(stopFrame())
+  })
+  const deltaTexts = []
+  const turnResult = await runTurn({
+    authorization: TOKEN,
+    userId: "u1",
+    messages: USER_MESSAGES,
+    tools: toolDeclarations,
+    onDelta: (deltaText) => deltaTexts.push(deltaText),
+  })
+  assert.equal(requestCount, 1, "已流式输出后不能再重试，否则正文重复")
+  assert.equal(deltaTexts.join("").length, bodyText.length, "正文只能流给客户端一次")
+  assert.match(turnResult.error, /工具调用被拒绝/)
+  assert.match(turnResult.error, /request_id/)
+})
+
+test("已流式输出思考后工具调用被拒：不再重试，思考不重复", async () => {
+  const toolDeclarations = [
+    {
+      type: "function",
+      function: {
+        name: "read",
+        description: "读文件",
+        parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+      },
+    },
+  ]
+  let requestCount = 0
+  sse((requestBody, _requestObject, responseObject) => {
+    requestCount++
+    responseObject.write(frame("", { reasoningContent: "先想一想再调用" }))
+    responseObject.write(frame(toolCallMarker(requestBody, '{"name":"read","arguments":{"path":"a"}}', { id: "wrong-request-id" })))
+    responseObject.write(stopFrame())
+  })
+  const reasoningTexts = []
+  const turnResult = await runTurn({
+    authorization: TOKEN,
+    userId: "u1",
+    messages: USER_MESSAGES,
+    tools: toolDeclarations,
+    onReasoning: (reasoningText) => reasoningTexts.push(reasoningText),
+  })
+  assert.equal(requestCount, 1, "已流式输出思考后不能再重试")
+  assert.equal(reasoningTexts.join(""), "先想一想再调用")
+  assert.match(turnResult.error, /工具调用被拒绝/)
+})
+
+function streamedResponse(chunkTexts, { headers = {}, keepOpen = false, cancelState } = {}) {
+  const textEncoder = new TextEncoder()
+  return new Response(
+    new ReadableStream({
+      start(controller) {
+        for (const chunkText of chunkTexts) controller.enqueue(textEncoder.encode(chunkText))
+        if (!keepOpen) controller.close()
+      },
+      cancel() {
+        if (cancelState) cancelState.cancelled = true
+      },
+    }),
+    { status: 200, headers },
+  )
+}
+
+test("缺 content-type/text/plain：永不结束流按首包/空闲超时失败并取消 reader", async () => {
+  for (const headers of [{}, { "content-type": "text/plain; charset=utf-8" }]) {
+    const idleCancelState = { cancelled: false }
+    const idleFetchImpl = async () =>
+      streamedResponse([frame("开头")], { headers, keepOpen: true, cancelState: idleCancelState })
+    const idleStartedAt = Date.now()
+    const idleError = await runTurn({
+      authorization: TOKEN,
+      userId: "u1",
+      messages: USER_MESSAGES,
+      fetchImpl: idleFetchImpl,
+      idleTimeoutMs: 30,
+      firstPacketTimeoutMs: 500,
+    }).then(
+      () => null,
+      (caughtError) => caughtError,
+    )
+    assert.equal(idleError?.name, "TimeoutError")
+    assert.equal(idleError?.status, 504)
+    assert.ok(Date.now() - idleStartedAt < 500)
+    assert.equal(idleCancelState.cancelled, true)
+
+    const firstCancelState = { cancelled: false }
+    const firstFetchImpl = async () =>
+      streamedResponse([], { headers, keepOpen: true, cancelState: firstCancelState })
+    const firstStartedAt = Date.now()
+    const firstError = await runTurn({
+      authorization: TOKEN,
+      userId: "u1",
+      messages: USER_MESSAGES,
+      fetchImpl: firstFetchImpl,
+      idleTimeoutMs: 500,
+      firstPacketTimeoutMs: 30,
+    }).then(
+      () => null,
+      (caughtError) => caughtError,
+    )
+    assert.equal(firstError?.name, "TimeoutError")
+    assert.equal(firstError?.status, 504)
+    assert.ok(Date.now() - firstStartedAt < 500)
+    assert.equal(firstCancelState.cancelled, true)
+  }
+})
+
+test("缺 content-type/text/plain：stop 帧不关闭流与 [DONE] 都立即返回并取消 reader", async () => {
+  for (const headers of [{}, { "content-type": "text/plain; charset=utf-8" }]) {
+    const stopCancelState = { cancelled: false }
+    let fetchCount = 0
+    const stopFetchImpl = async () => {
+      fetchCount++
+      return streamedResponse([frame("提前结束", { finishReason: "stop" }), frame("后面不该出现")], {
+        headers,
+        keepOpen: true,
+        cancelState: stopCancelState,
+      })
+    }
+    const stopStartedAt = Date.now()
+    const stopTurnResult = await runTurn({
+      authorization: TOKEN,
+      userId: "u1",
+      messages: USER_MESSAGES,
+      fetchImpl: stopFetchImpl,
+      idleTimeoutMs: 5000,
+      firstPacketTimeoutMs: 5000,
+    })
+    assert.equal(stopTurnResult.text, "提前结束")
+    assert.equal(stopTurnResult.error, "")
+    assert.ok(Date.now() - stopStartedAt < 1000)
+    assert.equal(stopCancelState.cancelled, true)
+    assert.equal(fetchCount, 1)
+
+    const doneCancelState = { cancelled: false }
+    const doneFetchImpl = async () =>
+      streamedResponse([frame("帧内容"), "data: [DONE]\n\n", frame("后面不该出现")], {
+        headers,
+        keepOpen: true,
+        cancelState: doneCancelState,
+      })
+    const doneTurnResult = await runTurn({
+      authorization: TOKEN,
+      userId: "u1",
+      messages: USER_MESSAGES,
+      fetchImpl: doneFetchImpl,
+      idleTimeoutMs: 5000,
+      firstPacketTimeoutMs: 5000,
+    })
+    assert.equal(doneTurnResult.text, "帧内容")
+    assert.equal(doneTurnResult.error, "")
+    assert.equal(doneCancelState.cancelled, true)
+  }
+})
+
+test("缺 content-type/text/plain：纯文本前缀不误判为 SSE，按原文输出", async () => {
+  const plainPayloads = [
+    "纯文本回答",
+    "data: 普通文本开头",
+    ": 冒号开头普通文本",
+    "id: 普通文本开头",
+    "event: 普通文本开头",
+    "retry: 普通文本开头",
+  ]
+  for (const headers of [{}, { "content-type": "text/plain; charset=utf-8" }]) {
+    for (const rawPayload of plainPayloads) {
+      const fetchImpl = async () => streamedResponse([rawPayload], { headers })
+      const turnResult = await runTurn({
+        authorization: TOKEN,
+        userId: "u1",
+        messages: USER_MESSAGES,
+        fetchImpl,
+        idleTimeoutMs: 500,
+        firstPacketTimeoutMs: 500,
+      })
+      assert.equal(turnResult.text, rawPayload)
+      assert.equal(turnResult.error, "")
+    }
+  }
+})

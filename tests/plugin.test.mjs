@@ -20,6 +20,21 @@ process.env.MCLOUD_USER_BASE = fakeUpstream.url
 process.env.MCLOUD_BENEFIT_BASE = fakeUpstream.url
 process.env.MCLOUD_PERSONAL_BASE = fakeUpstream.url
 
+const PUBLIC_ASSET_BASE = "https://assets.example.test"
+const realFetch = globalThis.fetch
+globalThis.fetch = (requestInput, init) => {
+  const requestUrl =
+    typeof requestInput === "string"
+      ? requestInput
+      : requestInput instanceof URL
+        ? requestInput.toString()
+        : (requestInput?.url ?? "")
+  if (requestUrl.startsWith(PUBLIC_ASSET_BASE)) {
+    return realFetch(requestUrl.replace(PUBLIC_ASSET_BASE, fakeUpstream.url), init)
+  }
+  return realFetch(requestInput, init)
+}
+
 const { LingxiPlugin } = await import("../index.mjs")
 const hooks = await LingxiPlugin({})
 
@@ -37,13 +52,22 @@ test("config：provider 注册正确，未登录也有模型", () => {
   assert.equal(providerDeclaration.npm, "@ai-sdk/openai-compatible")
   const modelIds = Object.keys(providerDeclaration.models)
   assert.ok(modelIds.length >= 10)
-  assert.ok(modelIds.includes("huoshan_deepseek_v4_1_flash"))
-  const modelEntry = providerDeclaration.models["huoshan_deepseek_v4_1_flash"]
+  assert.ok(modelIds.includes("deepseek-v4.1-flash-1017"))
+  assert.ok(modelIds.includes("glm-5.3"))
+  assert.ok(!modelIds.includes("huoshan_deepseek_v4_1_flash"), "旧 id 不列在模型表")
+  assert.ok(!modelIds.includes("huoshan_glm_5_3"), "旧 id 不列在模型表")
+  const modelEntry = providerDeclaration.models["deepseek-v4.1-flash-1017"]
+  assert.equal(modelEntry.name, "DeepSeek V4.1 Flash 1017")
+  assert.equal(modelEntry.api.id, "huoshan_deepseek_v4_1_flash")
+  assert.equal(modelEntry.apiId, "huoshan_deepseek_v4_1_flash")
   assert.equal(modelEntry.capabilities.toolcall, true, "工具调用是本插件模拟的，但对外确实可用")
-  assert.equal(providerDeclaration.models["huoshan_glm_5_3"].capabilities.toolcall, false, "GLM-5.3 实测不按标记调用")
+  const glmEntry = providerDeclaration.models["glm-5.3"]
+  assert.equal(glmEntry.name, "GLM-5.3")
+  assert.equal(glmEntry.api.id, "huoshan_glm_5_3")
+  assert.equal(glmEntry.capabilities.toolcall, false, "GLM-5.3 实测不按标记调用")
   assert.equal(providerDeclaration.models["jiutian"].capabilities.toolcall, false, "九天实测带工具提示返回空正文")
   assert.equal(modelEntry.variants, undefined, "上游只有布尔思考开关，没有档位")
-  assert.deepEqual(modelEntry.limit, { context: 40000, output: 32768 }, "上下文取 maxInputLength，输出取实测下界")
+  assert.deepEqual(modelEntry.limit, { context: 40000, output: 32768 }, "上下文取 maxInputLength，输出取文档实测下界 32768（来源 docs/protocol.md 八）")
 })
 
 test("auth：浏览器登录 + 粘贴令牌、图标、并发上限、没有插件开关", () => {
@@ -99,31 +123,40 @@ test("粘贴令牌：登录方法能校验并返回 oauth 形状", async () => {
 
 test("models：登录后从 agent/list 与 config/get 拿清单、上下文与倍率", async () => {
   const models = await hooks.provider.models(undefined, { auth: { type: "api", key: TOKEN } })
-  assert.ok(models["huoshan_deepseek_v4_1_flash"])
-  assert.equal(models["huoshan_deepseek_v4_1_flash"].name, "DeepSeek-V4.1-Flash", "展示名用上游 description")
-  assert.equal(models["huoshan_deepseek_v4_1_flash"].variants, undefined, "enableSetThinking:false 的模型不挂档位")
-  assert.equal(models["huoshan_deepseek_v4_1_flash"].rate, 0.8, "tokenRatio 要映射到倍率")
-  assert.equal(models["huoshan_deepseek_v4_1_flash"].limit.context, 40000, "maxInputLength 要映射到上下文")
-  assert.equal(models["huoshan_deepseek_v4_1_flash"].limit.output, 32768, "输出上限取实测下界")
-  assert.equal(models["blian_qwen38_max"].limit.context, 800000)
-  assert.equal(models["blian_qwen38_max"].rate, undefined, "tokenRatio 为空时不写倍率，不沿用旧表")
-  assert.equal(models["blian_qwen38_max"].variants, undefined)
+  assert.ok(models["deepseek-v4.1-flash-1017"])
+  assert.ok(!models["huoshan_deepseek_v4_1_flash"], "旧 id 不列在模型表")
+  assert.equal(models["deepseek-v4.1-flash-1017"].name, "DeepSeek V4.1 Flash 1017", "公开显示名与 id 对齐")
+  assert.equal(models["deepseek-v4.1-flash-1017"].api.id, "huoshan_deepseek_v4_1_flash", "上游真实 id 留在 api")
+  assert.equal(models["deepseek-v4.1-flash-1017"].apiId, "huoshan_deepseek_v4_1_flash")
+  assert.equal(models["deepseek-v4.1-flash-1017"].variants, undefined, "enableSetThinking:false 的模型不挂档位")
+  assert.equal(models["deepseek-v4.1-flash-1017"].rate, 0.8, "tokenRatio 要映射到倍率")
+  assert.equal(models["deepseek-v4.1-flash-1017"].limit.context, 40000, "maxInputLength 要映射到上下文")
+  assert.equal(models["deepseek-v4.1-flash-1017"].limit.output, 32768, "输出上限取文档实测下界 32768（来源 docs/protocol.md 八）")
+  assert.equal(models["deepseek-v4.1-flash-1017"].tag, "40K")
+  assert.equal(models["qwen3.8-max"].limit.context, 800000)
+  assert.equal(models["qwen3.8-max"].tag, "800K")
+  assert.equal(models["qwen3.8-max"].rate, undefined, "tokenRatio 为空时不写倍率，不沿用旧表")
+  assert.equal(models["qwen3.8-max"].variants, undefined)
   assert.ok(!("happyhorse-1.1-r2v" in models), "不发明上游目录外的模型 id")
   assert.ok(!("moma_kimi_k3_1_pro" in models), "账号白名单外的模型不列")
+  assert.ok(!("Wan2.7-Image" in models), "未验证可路由的图片模型不列")
 })
 
 test("models：没有令牌时退回兜底表（别显示 0 models）", async () => {
   const models = await hooks.provider.models(undefined, { auth: undefined })
   assert.ok(Object.keys(models).length >= 10)
-  assert.equal(models["huoshan_glm_5_3"].rate, undefined, "没有 tokenRatio 就没有 rate")
-  assert.equal(models["blian_qwen38_flash"].rate, undefined)
+  assert.equal(models["glm-5.3"].rate, undefined, "没有 tokenRatio 就没有 rate")
+  assert.equal(models["glm-5.3"].api.id, "huoshan_glm_5_3")
+  assert.equal(models["glm-5.3"].name, "GLM-5.3")
+  assert.equal(models["deepseek-v4.1-flash-1017"].api.id, "huoshan_deepseek_v4_1_flash")
+  assert.equal(models["qwen3.8-flash"].rate, undefined)
   assert.equal(models["Seedream-5.0-flash-image"].id, "Seedream-5.0-flash-image")
   assert.equal(models["Seedream-5.0-flash-image"].api.id, "Seedream-5.0-flash")
-  assert.equal(models["Seedream-5.0-flash-image"].name, "Seedream-5.0-flash")
+  assert.equal(models["Seedream-5.0-flash-image"].name, "Seedream-5.0-flash Image")
   assert.equal(models["Seedream-5.0-flash-image"].capabilities.output.image, true)
   assert.equal(models["Seedream-5.0-flash-image"].capabilities.output.text, false)
   assert.equal(models["Seedream-5.0-flash-image"].limit, undefined, "图像模型宿主不读 limit")
-  assert.equal(models["Wan2.7-Image"].api.id, "Wan2.7-Image")
+  assert.equal(models["Wan2.7-Image"], undefined, "未验证可路由的图片模型不列")
 })
 
 test("usage：读真额度（60万授予 / 10万已用 → 剩余 50万），卡片只留 Token 窗口", async () => {
@@ -300,6 +333,7 @@ test("端到端：没有令牌 → 401，不打上游", async () => {
     body: JSON.stringify({ messages: [{ role: "user", content: "hi" }] }),
   })
   assert.equal(fetchResponse.status, 401)
+  assert.equal(fetchResponse.headers.get("x-magpie-sign-in"), "expired")
   assert.equal((await fetchResponse.json()).error.code, "sign_in_required")
   assert.equal(
     fakeUpstream.requests.length,
@@ -314,7 +348,17 @@ test("端到端：/models 路由给不认识 magpie 的客户端用", async () =
   assert.equal(fetchResponse.status, 200)
   const responseBody = await fetchResponse.json()
   assert.equal(responseBody.object, "list")
-  assert.ok(responseBody.data.some((modelEntry) => modelEntry.id === "blian_qwen38_max"))
+  assert.ok(responseBody.data.some((modelEntry) => modelEntry.id === "qwen3.8-max"))
+  assert.ok(!responseBody.data.some((modelEntry) => modelEntry.id === "blian_qwen38_max"), "旧 id 不列出")
+  assert.ok(responseBody.data.some((modelEntry) => modelEntry.id === "deepseek-v4.1-flash-1017"))
+  assert.ok(!responseBody.data.some((modelEntry) => modelEntry.id === "huoshan_deepseek_v4_1_flash"), "旧 id 不列出")
+  const deepseekEntry = responseBody.data.find((modelEntry) => modelEntry.id === "deepseek-v4.1-flash-1017")
+  assert.equal(deepseekEntry.api_id, "huoshan_deepseek_v4_1_flash")
+  assert.ok(responseBody.data.some((modelEntry) => modelEntry.id === "Seedream-5.0-flash-image"), "图片模型用目录 id")
+  assert.ok(!responseBody.data.some((modelEntry) => modelEntry.id === "Wan2.7-Image"), "不可路由图片模型不列出")
+  assert.ok(!responseBody.data.some((modelEntry) => modelEntry.id === "Seedream-5.0-flash"), "不再输出原始 code")
+  const seedreamEntry = responseBody.data.find((modelEntry) => modelEntry.id === "Seedream-5.0-flash-image")
+  assert.equal(seedreamEntry.api_id, "Seedream-5.0-flash")
 })
 
 test("端到端：不支持的端点 → 501", async () => {
@@ -333,7 +377,7 @@ test("package.json：入口、清单、图标与代码里那份一致", () => {
   assert.equal(pkg.magpie.maxConcurrency, hooks.auth.maxConcurrency)
 })
 
-test("端到端：上游返回的模型与请求不一致时仍返回回答", async () => {
+test("端到端：上游返回的模型与请求不一致时仍返回回答，响应 model 统一为请求公开 id", async () => {
   fakeUpstream.setChatHandler((_requestBody, _requestObject, responseObject) => {
     responseObject.writeHead(200, { "content-type": "text/event-stream" })
     responseObject.write(frame("旧模型回答", { modelType: "blian_qwen38_flash", finishReason: "stop" }))
@@ -349,7 +393,7 @@ test("端到端：上游返回的模型与请求不一致时仍返回回答", as
   assert.equal(fetchResponse.status, 200)
   const responseBody = await fetchResponse.json()
   assert.equal(responseBody.choices[0].message.content, "旧模型回答")
-  assert.equal(responseBody.model, "blian_qwen38_flash")
+  assert.equal(responseBody.model, "deepseek-v4.1-flash-1017")
 })
 
 test("tool_choice:none 时不把工具清单发给模型", async () => {
@@ -437,7 +481,7 @@ test("images/generations：生成后立即下载，返回 b64_json 不依赖签�
         success: true,
         data: {
           flowResult: {
-            fileList: [{ fileId: "f1", category: "image", content: `${fakeUpstream.url}/img/red.png` }],
+            fileList: [{ fileId: "f1", category: "image", content: `${PUBLIC_ASSET_BASE}/img/red.png` }],
           },
         },
       })}\n\n`,
@@ -459,7 +503,7 @@ test("images/generations：生成后立即下载，返回 b64_json 不依赖签�
   assert.equal(responseBody.data[0].url, undefined, "不再给会过期的签名 URL")
 })
 
-test("images/generations：目录别名与真实上游 id 都解析，回复真实模型名", async () => {
+test("images/generations：目录别名与真实上游 id 都解析，响应 model 统一为公开图片模型 id", async () => {
   fakeUpstream.setChatHandler((_requestBody, _requestObject, responseObject) => {
     responseObject.writeHead(200, { "content-type": "text/event-stream" })
     responseObject.write(
@@ -467,7 +511,8 @@ test("images/generations：目录别名与真实上游 id 都解析，回复真�
         success: true,
         data: {
           flowResult: {
-            fileList: [{ fileId: "f1", category: "image", content: `${fakeUpstream.url}/img/red.png` }],
+            modelType: "Seedream-5.0-flash",
+            fileList: [{ fileId: "f1", category: "image", content: `${PUBLIC_ASSET_BASE}/img/red.png` }],
           },
         },
       })}\n\n`,
@@ -483,7 +528,7 @@ test("images/generations：目录别名与真实上游 id 都解析，回复真�
     })
     assert.equal(fetchResponse.status, 200, requestedModel)
     const responseBody = await fetchResponse.json()
-    assert.equal(responseBody.model, "Seedream-5.0-flash", requestedModel)
+    assert.equal(responseBody.model, "Seedream-5.0-flash-image", requestedModel)
     assert.equal(responseBody.data.length, 1)
   }
 })
@@ -504,7 +549,7 @@ test("模型能力：input/output 都显式写全五键；fromAccountConfig 与�
   })
   assert.ok(liveModels["Seedream-5.0-flash-image"])
   assert.equal(liveModels["Seedream-5.0-flash-image"].api.id, "Seedream-5.0-flash")
-  assert.equal(liveModels["Wan2.7-Image"].api.id, "Wan2.7-Image")
+  assert.equal(liveModels["Wan2.7-Image"], undefined, "未验证可路由的图片模型不进入模型表")
   assert.equal(liveModels["chat-x"].capabilities.output.image, false)
   assert.ok(fallbackModels()["Seedream-5.0-flash-image"])
   assert.equal(fallbackModels()["Seedream-5.0-flash"], undefined)
@@ -593,7 +638,7 @@ test("视觉：公网图片 URL 会被下载并上传，不再只发 [图片] �
           role: "user",
           content: [
             { type: "text", text: "这是什么颜色" },
-            { type: "image_url", image_url: { url: `${fakeUpstream.url}/img/red.png` } },
+            { type: "image_url", image_url: { url: `${PUBLIC_ASSET_BASE}/img/red.png` } },
           ],
         },
       ],
@@ -757,7 +802,7 @@ test("视觉：图片 URL 下载失败 → 400，带下载失败原文", async (
           role: "user",
           content: [
             { type: "text", text: "这是什么" },
-            { type: "image_url", image_url: { url: `${fakeUpstream.url}/img/missing.png` } },
+            { type: "image_url", image_url: { url: `${PUBLIC_ASSET_BASE}/img/missing.png` } },
           ],
         },
       ],
@@ -866,4 +911,64 @@ test("chat 里要求画图（流式）：润色文案不流出去，只流图片
     .map((sseLine) => JSON.parse(sseLine.slice(6)))
   const streamedText = sseEvents.map((sseEvent) => sseEvent.choices?.[0]?.delta?.content || "").join("")
   assert.equal(streamedText, "![图片](https://example.test/dog.jpg)")
+})
+
+test("chat：model 带 mcloud/ 前缀时按目录解析并正常回答", async () => {
+  fakeUpstream.setChatHandler((_requestBody, _requestObject, responseObject) => {
+    responseObject.writeHead(200, { "content-type": "text/event-stream" })
+    responseObject.write(frame("带前缀也能用", { finishReason: "stop" }))
+    responseObject.end()
+  })
+  const loader = await loaderFor(basicToken({ phone: "13500135010", secret: "prefix0001" }))
+  const fetchResponse = await loader.fetch(`${loader.baseURL}/chat/completions`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model: "mcloud/huoshan_deepseek_v4_1_flash", stream: false, messages: [{ role: "user", content: "hi" }] }),
+  })
+  assert.equal(fetchResponse.status, 200)
+  const responseBody = await fetchResponse.json()
+  assert.equal(responseBody.choices[0].message.content, "带前缀也能用")
+
+  const imageModelResponse = await loader.fetch(`${loader.baseURL}/chat/completions`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model: "mcloud/Seedream-5.0-flash-image", stream: false, messages: [{ role: "user", content: "hi" }] }),
+  })
+  assert.equal(imageModelResponse.status, 400)
+  assert.match((await imageModelResponse.json()).error.message, /图片生成模型/)
+})
+
+test("粘贴令牌：写入宿主账号库成功时调用 client.auth.set 并返回 success", async () => {
+  let savedPayload = null
+  const recordingClient = {
+    auth: {
+      set: async (payloadValue) => {
+        savedPayload = payloadValue
+      },
+    },
+  }
+  const recordingPlugin = await LingxiPlugin({ client: recordingClient })
+  const pasteMethod = recordingPlugin.auth.methods.find((methodEntry) => methodEntry.label === "粘贴令牌")
+  const authorizationStart = await pasteMethod.authorize()
+  const successResult = await authorizationStart.callback(TOKEN)
+  assert.equal(successResult.type, "success")
+  assert.equal(savedPayload.path.id, "mcloud")
+  assert.equal(savedPayload.body.access, TOKEN)
+})
+
+test("粘贴令牌：写入宿主账号库失败时明确返回 failed 与中文原因", async () => {
+  const failingClient = {
+    auth: {
+      set: async () => {
+        throw new Error("account store read-only")
+      },
+    },
+  }
+  const failingPlugin = await LingxiPlugin({ client: failingClient })
+  const pasteMethod = failingPlugin.auth.methods.find((methodEntry) => methodEntry.label === "粘贴令牌")
+  const authorizationStart = await pasteMethod.authorize()
+  const failedResult = await authorizationStart.callback(TOKEN)
+  assert.equal(failedResult.type, "failed")
+  assert.match(failedResult.error, /账号库/)
+  assert.match(failedResult.error, /account store read-only/)
 })

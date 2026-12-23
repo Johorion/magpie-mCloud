@@ -1,4 +1,51 @@
+import { envInteger } from "./config.mjs"
+import { redactText } from "./redact.mjs"
+
 export const CLIENT_INFO = "||9|7.18.1|shell|shellVs|visitorId||android 13||||||"
+
+export const DEFAULT_JSON_TIMEOUT_MS = 30_000
+export const DEFAULT_FIRST_PACKET_TIMEOUT_MS = 60_000
+export const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 120_000
+export const MAX_TIMEOUT_MS = 3_600_000
+
+export function configuredFirstPacketTimeoutMs(env = process.env) {
+  return envInteger(env, "MCLOUD_FIRST_PACKET_TIMEOUT_MS", DEFAULT_FIRST_PACKET_TIMEOUT_MS, {
+    min: 1,
+    max: MAX_TIMEOUT_MS,
+  })
+}
+
+export function configuredStreamIdleTimeoutMs(env = process.env) {
+  return envInteger(env, "MCLOUD_STREAM_IDLE_TIMEOUT_MS", DEFAULT_STREAM_IDLE_TIMEOUT_MS, {
+    min: 1,
+    max: MAX_TIMEOUT_MS,
+  })
+}
+
+export function requestSignalWithTimeout(signal, timeoutMs) {
+  const timeoutValue = Number(timeoutMs)
+  if (!Number.isFinite(timeoutValue) || timeoutValue <= 0) return signal
+  const timeoutSignal = AbortSignal.timeout(timeoutValue)
+  return signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal
+}
+
+export async function fetchWithTimeout({ url, init = {}, fetchImpl = fetch, signal, timeoutMs } = {}) {
+  const numericTimeout = Number(timeoutMs)
+  if (!Number.isFinite(numericTimeout) || numericTimeout <= 0) {
+    return fetchImpl(url, { ...init, ...(signal ? { signal } : {}) })
+  }
+  const timeoutController = new AbortController()
+  const timeoutSeconds = Math.max(1, Math.round(numericTimeout / 1000))
+  const timeoutTimer = setTimeout(() => {
+    timeoutController.abort(new DOMException(`上游 ${timeoutSeconds} 秒没有返回响应`, "TimeoutError"))
+  }, numericTimeout)
+  const requestSignal = signal ? AbortSignal.any([signal, timeoutController.signal]) : timeoutController.signal
+  try {
+    return await fetchImpl(url, { ...init, signal: requestSignal })
+  } finally {
+    clearTimeout(timeoutTimer)
+  }
+}
 
 export const AI_BASE = (process.env.MCLOUD_AI_BASE || "https://ai.yun.139.com").replace(/\/+$/, "")
 
@@ -27,21 +74,22 @@ export function requestHeaders({ authorization, version = "v1", accept = "applic
 }
 
 export class UpstreamError extends Error {
-  constructor(message, { status = 502, code = "", body = "" } = {}) {
+  constructor(message, { status = 502, code = "", body = "", headers = null } = {}) {
     super(message)
     this.name = "UpstreamError"
     this.status = status
     this.code = code
     this.body = body
+    this.headers = headers
   }
 }
 
-export async function postJson(url, { authorization, body, version = "v2", fetchImpl = fetch, signal } = {}) {
+export async function postJson(url, { authorization, body, version = "v2", fetchImpl = fetch, signal, timeoutMs = DEFAULT_JSON_TIMEOUT_MS } = {}) {
   const httpResponse = await fetchImpl(url, {
     method: "POST",
     headers: requestHeaders({ authorization, version }),
     body: JSON.stringify(body ?? {}),
-    signal,
+    signal: requestSignalWithTimeout(signal, timeoutMs),
   })
   const responseText = await httpResponse.text()
   let parsedJson = null
@@ -50,10 +98,12 @@ export async function postJson(url, { authorization, body, version = "v2", fetch
   } catch {
   }
   if (!httpResponse.ok || !parsedJson || parsedJson.success === false) {
-    throw new UpstreamError(parsedJson?.message || parsedJson?.msg || responseText.slice(0, 200) || `HTTP ${httpResponse.status}`, {
+    const rawMessage = parsedJson?.message || parsedJson?.msg || responseText.slice(0, 200) || `HTTP ${httpResponse.status}`
+    throw new UpstreamError(redactText(String(rawMessage)).slice(0, 300), {
       status: httpResponse.status,
       code: String(parsedJson?.code || ""),
-      body: responseText.slice(0, 2000),
+      body: redactText(responseText.slice(0, 2000)),
+      headers: httpResponse.headers,
     })
   }
   return parsedJson
@@ -90,6 +140,7 @@ export async function postChat({
   signal,
   fetchImpl = fetch,
   tid,
+  timeoutMs = configuredFirstPacketTimeoutMs(),
 } = {}) {
   const requestBody = {
     userId,
@@ -114,11 +165,16 @@ export async function postChat({
       ...(attachment ? { attachment } : {}),
     },
   }
-  const httpResponse = await fetchImpl(`${AI_BASE}/api/outer/assistant/chat/v2/add`, {
-    method: "POST",
-    headers: requestHeaders({ authorization, version: "v1", accept: "text/event-stream", tid }),
-    body: JSON.stringify(requestBody),
+  const httpResponse = await fetchWithTimeout({
+    url: `${AI_BASE}/api/outer/assistant/chat/v2/add`,
+    init: {
+      method: "POST",
+      headers: requestHeaders({ authorization, version: "v1", accept: "text/event-stream", tid }),
+      body: JSON.stringify(requestBody),
+    },
+    fetchImpl,
     signal,
+    timeoutMs,
   })
   return { res: httpResponse, body: requestBody }
 }
@@ -169,4 +225,3 @@ export function localIso(date = new Date()) {
     `${padNumber(date.getMilliseconds(), 3)}${offsetSign}${padNumber(Math.trunc(offsetMinutes / 60))}:${padNumber(offsetMinutes % 60)}`
   )
 }
-

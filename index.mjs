@@ -1,23 +1,44 @@
 import { readFileSync } from "node:fs"
 import {
   accountModels,
-  ensureModel,
   ensureUserId,
-  modelSwitchNeeded,
+  isCredentialFailure,
   resolveModelType,
-  runAccountExclusive,
+  runWithAccountModel,
 } from "./src/account.mjs"
 import { AI_BASE, fetchUserId } from "./src/api.mjs"
 import { findBrowser, LOGIN_PAGE, startLoginWindow } from "./src/cdp-login.mjs"
 import { estimateTokens, runTurn } from "./src/chat.mjs"
+import { accountCooldownRemaining } from "./src/cooldown.mjs"
 import { generateImages } from "./src/images.mjs"
 import { accountLabel, isExpired, maskPhone, normalizeCredential } from "./src/credential.mjs"
 import { CODES, errorResponse, jsonError, notImplemented, signInRequired } from "./src/errors.mjs"
 import { ICON } from "./src/icon.mjs"
-import { EXPORT_ACTION_ID, exportAccountsMessage, withExportAction } from "./src/export-accounts.mjs"
+import {
+  EXPORT_ACTION_ID,
+  exportAccountsMessage,
+  resolveIncludeCredentials,
+  withExportAction,
+} from "./src/export-accounts.mjs"
+import { waitForAccountRequestSlot } from "./src/pacing.mjs"
+import { validateChatParameters, validateImageParameters } from "./src/params.mjs"
 import { IMAGE_COMMAND } from "./src/protocol.mjs"
-import { PROVIDER, PROVIDER_NAME, apiModelIdOf, fallbackModels, fromAccountConfig } from "./src/models.mjs"
+import {
+  PROVIDER,
+  PROVIDER_NAME,
+  VERIFIED_IMAGE_MODEL_IDS,
+  echoedModelOf,
+  fallbackModels,
+  fromAccountConfig,
+  isUnverifiedImageModel,
+  isVerifiedImageModel,
+  knownPublicModelIdOf,
+  modelRequestMatches,
+  publicModelIdOf,
+  publicModelNameOf,
+} from "./src/models.mjs"
 import { DEFAULT_BUDGET, DEFAULT_HISTORY_BUDGET } from "./src/prompt.mjs"
+import { redactText } from "./src/redact.mjs"
 import { selectToolsForChoice } from "./src/tools.mjs"
 import { readMemberPlan, readTokenBenefit, tokenWindowFromBenefit } from "./src/usage.mjs"
 import {
@@ -171,6 +192,25 @@ function credentialOf(auth) {
   return { ok: true, credential: normalizedCredential.credential }
 }
 
+function cooldownBlockedResponse(authorization) {
+  const remainingMs = accountCooldownRemaining(authorization)
+  if (remainingMs <= 0) return null
+  const retryAfterSeconds = Math.max(1, Math.ceil(remainingMs / 1000))
+  return jsonError(
+    429,
+    `该账号处于上游限流冷却中，请约 ${retryAfterSeconds} 秒后再试（本次未发往上游）`,
+    CODES.accountCooldown,
+    "rate_limited",
+    { "retry-after": String(retryAfterSeconds) },
+  )
+}
+
+function findImageModelEntry(modelId, catalog) {
+  const rawModelId = String(modelId ?? "").trim().replace(/^mcloud\//, "")
+  if (!rawModelId) return null
+  return Object.values(catalog || {}).find((modelRecord) => modelRequestMatches(modelRecord, rawModelId)) || null
+}
+
 async function verifyCredential(authorization) {
   const userId = await fetchUserId({ authorization })
   return { ok: true, userId }
@@ -188,7 +228,7 @@ function successFrom(loginResult) {
 }
 
 async function persistAccount(client, successResult) {
-  if (!client?.auth?.set) return
+  if (!client?.auth?.set) return { ok: true }
   try {
     await client.auth.set({
       path: { id: PROVIDER },
@@ -201,7 +241,13 @@ async function persistAccount(client, successResult) {
         ...(successResult.uid ? { uid: successResult.uid } : {}),
       },
     })
-  } catch {}
+    return { ok: true }
+  } catch (persistError) {
+    return {
+      ok: false,
+      warning: `令牌校验通过，但没写入 magpie 账号库：${redactText(String(persistError?.message || persistError)).slice(0, 160)}。请重试登录；若反复失败，检查 magpie 账号存储是否可写`,
+    }
+  }
 }
 
 async function loginWithToken(rawTokenText, client) {
@@ -213,7 +259,7 @@ async function loginWithToken(rawTokenText, client) {
     reason: String(verifyError?.message || verifyError),
   }))
   if (!verification.ok) {
-    return { type: "failed", error: `令牌没通过校验：${String(verification.reason || "未知原因").slice(0, 300)}` }
+    return { type: "failed", error: `令牌没通过校验：${redactText(String(verification.reason || "未知原因")).slice(0, 300)}` }
   }
   const success = successFrom({
     authorization: credential.authorization,
@@ -221,7 +267,8 @@ async function loginWithToken(rawTokenText, client) {
     userId: verification.userId,
     expiresAt: credential.expiresAt,
   })
-  await persistAccount(client, success)
+  const persisted = await persistAccount(client, success)
+  if (!persisted.ok) return { type: "failed", error: persisted.warning }
   return success
 }
 
@@ -329,7 +376,8 @@ export const LingxiPlugin = async (input = {}, options = {}) => {
                     userId: captured.userId,
                     expiresAt: normalizeCredential(captured.authorization).credential?.expiresAt || null,
                   })
-                  await persistAccount(input?.client, success)
+                  const persisted = await persistAccount(input?.client, success)
+                  if (!persisted.ok) return { type: "failed", error: persisted.warning }
                   return success
                 } finally {
                   loginSession.stop()
@@ -381,16 +429,18 @@ export const LingxiPlugin = async (input = {}, options = {}) => {
             if (/\/models$/.test(pathname)) {
               try {
                 const models = await accountModels({ authorization: credential.authorization })
+                const catalog = fromAccountConfig({ models })
                 return Response.json({
                   object: "list",
-                  data: models.map((accountModel) => ({
-                    id: accountModel.code,
+                  data: Object.values(catalog).map((modelRecord) => ({
+                    id: modelRecord.id,
                     object: "model",
                     owned_by: PROVIDER_NAME,
+                    ...(modelRecord.api?.id && modelRecord.api.id !== modelRecord.id ? { api_id: modelRecord.api.id } : {}),
                   })),
                 })
               } catch (errorObject) {
-                return errorResponse(errorObject)
+                return errorResponse(errorObject, { authorization: credential.authorization })
               }
             }
 
@@ -409,33 +459,67 @@ export const LingxiPlugin = async (input = {}, options = {}) => {
               }
               const prompt = String(imageBody.prompt || "").trim()
               if (!prompt) return jsonError(400, "images/generations 需要非空的 prompt", CODES.invalidRequest)
+              const imageParameters = validateImageParameters(imageBody)
+              if (!imageParameters.ok) return jsonError(400, imageParameters.message, CODES.invalidRequest)
+              const imageIgnoredParams = imageParameters.ignoredParams
+              const imageIgnoredHeaders = imageIgnoredParams.length
+                ? { "x-magpie-ignored-params": imageIgnoredParams.join(",") }
+                : {}
+              const blockedByCooldown = cooldownBlockedResponse(credential.authorization)
+              if (blockedByCooldown) return blockedByCooldown
               const requestedImageCount = Math.max(1, Math.min(4, Number(imageBody.n) || 1))
               const requestedImageModel = String(imageBody.model || "").trim()
-              let resolvedImageModel = requestedImageModel
+              let resolvedImageModelId = ""
               if (requestedImageModel) {
-                const fallbackCatalog = fallbackModels()
-                const rawModelId = requestedImageModel.replace(/^mcloud\//, "")
-                const fallbackMatch = Object.values(fallbackCatalog).some(
-                  (modelRecord) =>
-                    modelRecord.id === rawModelId ||
-                    modelRecord.api?.id === rawModelId ||
-                    modelRecord.name === rawModelId,
-                )
-                if (fallbackMatch) {
-                  resolvedImageModel = apiModelIdOf(requestedImageModel, fallbackCatalog)
-                } else {
-                  try {
-                    const liveCatalog = fromAccountConfig({
-                      models: await accountModels({ authorization: credential.authorization }),
-                    })
-                    resolvedImageModel = apiModelIdOf(requestedImageModel, liveCatalog)
-                  } catch {
-                    resolvedImageModel = rawModelId
+                let liveCatalog = {}
+                let disabledImageModels = []
+                try {
+                  const accountModelList = await accountModels({ authorization: credential.authorization })
+                  if (Array.isArray(accountModelList?.disabledImageModels)) {
+                    disabledImageModels = accountModelList.disabledImageModels
+                  }
+                  liveCatalog = fromAccountConfig({ models: accountModelList })
+                } catch (accountFailure) {
+                  if (Array.isArray(accountFailure?.disabledImageModels)) {
+                    disabledImageModels = accountFailure.disabledImageModels
                   }
                 }
+                const requestedImageDisabled = disabledImageModels.some((disabledImageModel) =>
+                  modelRequestMatches({ code: disabledImageModel, kind: "image" }, requestedImageModel),
+                )
+                if (requestedImageDisabled) {
+                  return jsonError(400, `图片模型 ${requestedImageModel} 在当前账号已禁用或不可用`, CODES.invalidRequest)
+                }
+                const mergedCatalog = { ...fallbackModels(), ...liveCatalog }
+                const requestedEntry = findImageModelEntry(requestedImageModel, mergedCatalog)
+                if (!requestedEntry) {
+                  if (isUnverifiedImageModel(requestedImageModel)) {
+                    return jsonError(
+                      501,
+                      `暂不支持指定图片模型 ${requestedImageModel}：当前只实测可路由账号默认生图模型（${VERIFIED_IMAGE_MODEL_IDS.join("、")}）；未验证可路由的图片模型不会转发，以免模型归属失真`,
+                      CODES.notImplemented,
+                      "not_implemented",
+                    )
+                  }
+                  return jsonError(400, `未知图片模型：${requestedImageModel}`, CODES.invalidRequest)
+                }
+                if (requestedEntry.capabilities?.output?.text) {
+                  return jsonError(400, `${requestedImageModel} 是聊天模型，不能用于图片生成`, CODES.invalidRequest)
+                }
+                const upstreamImageCode = requestedEntry.api?.id || requestedEntry.apiId || requestedEntry.id
+                if (!isVerifiedImageModel(upstreamImageCode)) {
+                  return jsonError(
+                    501,
+                    `暂不支持指定图片模型 ${requestedImageModel}：当前只实测可路由账号默认生图模型（${VERIFIED_IMAGE_MODEL_IDS.join("、")}）；未验证可路由的图片模型不会转发，以免模型归属失真`,
+                    CODES.notImplemented,
+                    "not_implemented",
+                  )
+                }
+                resolvedImageModelId = requestedEntry.id
               }
               try {
                 const userId = await ensureUserId({ authorization: credential.authorization })
+                await waitForAccountRequestSlot(credential.authorization, { signal: init?.signal })
                 const generated = await generateImages({
                   authorization: credential.authorization,
                   userId,
@@ -445,6 +529,10 @@ export const LingxiPlugin = async (input = {}, options = {}) => {
                 })
                 const imageData = []
                 for (const imageItem of generated.data.slice(0, requestedImageCount)) {
+                  if (imageParameters.responseFormat === "url") {
+                    imageData.push({ url: imageItem.url, revised_prompt: prompt })
+                    continue
+                  }
                   let b64Json = ""
                   try {
                     const downloaded = await readAttachmentSource(imageItem.url, { signal: init?.signal })
@@ -456,13 +544,19 @@ export const LingxiPlugin = async (input = {}, options = {}) => {
                       : { url: imageItem.url, revised_prompt: prompt },
                   )
                 }
-                return Response.json({
-                  created: generated.created,
-                  ...(resolvedImageModel ? { model: resolvedImageModel } : {}),
-                  data: imageData,
-                })
+                const responseModel = requestedImageModel
+                  ? resolvedImageModelId || publicModelIdOf(requestedImageModel)
+                  : knownPublicModelIdOf(generated.model)
+                return Response.json(
+                  {
+                    created: generated.created,
+                    ...(responseModel ? { model: responseModel } : {}),
+                    data: imageData,
+                  },
+                  { headers: imageIgnoredHeaders },
+                )
               } catch (errorObject) {
-                return errorResponse(errorObject)
+                return errorResponse(errorObject, { authorization: credential.authorization })
               }
             }
 
@@ -482,11 +576,19 @@ export const LingxiPlugin = async (input = {}, options = {}) => {
             }
 
             const wantsStream = parsedBody.stream !== false
-            const modelId = String(parsedBody.model ?? "")
+            const modelId = String(parsedBody.model ?? "").trim().replace(/^mcloud\//, "")
             if (!Array.isArray(parsedBody.messages) || parsedBody.messages.length === 0) {
               return jsonError(400, "messages 不能为空", CODES.invalidRequest)
             }
+            const parameterCheck = validateChatParameters(parsedBody)
+            if (!parameterCheck.ok) return jsonError(400, parameterCheck.message, CODES.invalidRequest)
+            const ignoredChatParams = parameterCheck.ignoredParams
+            const ignoredChatHeaders = ignoredChatParams.length
+              ? { "x-magpie-ignored-params": ignoredChatParams.join(",") }
+              : {}
             const { tools, required: toolsRequired } = selectToolsForChoice(parsedBody.tools, parsedBody.tool_choice)
+            const blockedByCooldown = cooldownBlockedResponse(credential.authorization)
+            if (blockedByCooldown) return blockedByCooldown
 
             const abortController = new AbortController()
             const outerSignal = init?.signal ?? (reqInput instanceof Request ? reqInput.signal : undefined)
@@ -497,25 +599,41 @@ export const LingxiPlugin = async (input = {}, options = {}) => {
 
             let userId
             let resolvedModelType = ""
+            let requestedModelName = ""
+            let servedModelId = ""
+            let accountCatalog = null
             try {
               userId = await ensureUserId({ authorization: credential.authorization, signal: abortController.signal })
+              accountCatalog = await accountModels({
+                authorization: credential.authorization,
+                signal: abortController.signal,
+              }).catch(() => null)
               if (modelId) {
                 resolvedModelType = await resolveModelType({
                   authorization: credential.authorization,
                   modelId,
                   signal: abortController.signal,
                 })
+                if (resolvedModelType) {
+                  const matchingModel = accountCatalog?.find(
+                    (modelItem) => modelItem.kind === "chat" && modelItem.code === resolvedModelType,
+                  )
+                  requestedModelName = publicModelNameOf(resolvedModelType, matchingModel?.name || "")
+                }
+                servedModelId = resolvedModelType ? publicModelIdOf(resolvedModelType) : publicModelIdOf(modelId)
+              } else if (accountCatalog) {
+                const currentModel =
+                  accountCatalog.find((modelItem) => modelItem.kind === "chat" && modelItem.current) ||
+                  accountCatalog.find((modelItem) => modelItem.kind === "chat")
+                servedModelId = currentModel ? publicModelIdOf(currentModel.code) : ""
               }
             } catch (errorObject) {
-              return errorResponse(errorObject)
+              return errorResponse(errorObject, { authorization: credential.authorization })
             }
 
             if (modelId && !resolvedModelType) {
-              const accountCatalog = await accountModels({ authorization: credential.authorization }).catch(() => null)
               if (accountCatalog) {
-                const mediaModel = accountCatalog.find(
-                  (modelItem) => modelItem.code === modelId || modelItem.name === modelId,
-                )
+                const mediaModel = accountCatalog.find((modelItem) => modelRequestMatches(modelItem, modelId))
                 if (mediaModel && mediaModel.kind !== "chat") {
                   return jsonError(
                     400,
@@ -541,18 +659,12 @@ export const LingxiPlugin = async (input = {}, options = {}) => {
             }
 
             const executeTurn = async (hooks) => {
-              if (resolvedModelType) {
-                await ensureModel({
-                  authorization: credential.authorization,
-                  modelType: resolvedModelType,
-                  signal: abortController.signal,
-                })
-              }
               const settings = await modelSettings({
                 authorization: credential.authorization,
                 modelType: resolvedModelType,
                 signal: abortController.signal,
               })
+              await waitForAccountRequestSlot(credential.authorization, { signal: abortController.signal })
               return runTurn({
                 authorization: credential.authorization,
                 userId,
@@ -575,9 +687,12 @@ export const LingxiPlugin = async (input = {}, options = {}) => {
             }
 
             const callTurn = (hooks) =>
-              modelSwitchNeeded({ authorization: credential.authorization, modelType: resolvedModelType })
-                ? runAccountExclusive(credential.authorization, () => executeTurn(hooks))
-                : executeTurn(hooks)
+              runWithAccountModel({
+                authorization: credential.authorization,
+                modelType: resolvedModelType,
+                signal: abortController.signal,
+                task: () => executeTurn(hooks),
+              })
 
             const imagesForTurn = async (turnResult) => {
               if (turnResult.command !== IMAGE_COMMAND && turnResult.resultType !== 4) return null
@@ -592,6 +707,7 @@ export const LingxiPlugin = async (input = {}, options = {}) => {
                   )
                 }
                 try {
+                  await waitForAccountRequestSlot(credential.authorization, { signal: abortController.signal })
                   const generated = await generateImages({
                     authorization: credential.authorization,
                     userId,
@@ -601,6 +717,9 @@ export const LingxiPlugin = async (input = {}, options = {}) => {
                   })
                   imageList = generated.data
                 } catch (errorObject) {
+                  if (errorObject?.name === "AbortError") {
+                    return errorResponse(errorObject, { authorization: credential.authorization })
+                  }
                   return jsonError(
                     502,
                     `图片生成失败：${String(errorObject?.message || errorObject)}；上游给出的提示词：${imagePrompt.slice(0, 300)}`,
@@ -619,35 +738,46 @@ export const LingxiPlugin = async (input = {}, options = {}) => {
                 const imageAnswer = await imagesForTurn(turnResult)
                 if (imageAnswer instanceof Response) return imageAnswer
                 const answerText = imageAnswer ? imageAnswer.content : turnResult.text
-                return Response.json({
-                  id: `chatcmpl-${crypto.randomUUID()}`,
-                  object: "chat.completion",
-                  created: Math.floor(Date.now() / 1000),
-                  model: turnResult.model || modelId,
-                  choices: [
-                    {
-                      index: 0,
-                      message: {
-                        role: "assistant",
-                        content: answerText || (turnResult.toolCalls.length ? null : ""),
-                        ...(turnResult.reasoning ? { reasoning_content: turnResult.reasoning } : {}),
-                        ...(turnResult.toolCalls.length
-                          ? {
-                              tool_calls: turnResult.toolCalls.map((toolCall) => ({
-                                id: toolCall.id,
-                                type: "function",
-                                function: { name: toolCall.name, arguments: toolCall.arguments },
-                              })),
-                            }
-                          : {}),
+                return Response.json(
+                  {
+                    id: `chatcmpl-${crypto.randomUUID()}`,
+                    object: "chat.completion",
+                    created: Math.floor(Date.now() / 1000),
+                    model: echoedModelOf({
+                      requestedModel: modelId,
+                      modelCode: resolvedModelType,
+                      displayName: requestedModelName,
+                      currentModel: servedModelId,
+                      upstreamModel: turnResult.model,
+                    }),
+                    choices: [
+                      {
+                        index: 0,
+                        message: {
+                          role: "assistant",
+                          content: answerText || (turnResult.toolCalls.length ? null : ""),
+                          ...(turnResult.reasoning
+                            ? { reasoning_content: turnResult.reasoning, reasoning: turnResult.reasoning }
+                            : {}),
+                          ...(turnResult.toolCalls.length
+                            ? {
+                                tool_calls: turnResult.toolCalls.map((toolCall) => ({
+                                  id: toolCall.id,
+                                  type: "function",
+                                  function: { name: toolCall.name, arguments: toolCall.arguments },
+                                })),
+                              }
+                            : {}),
+                        },
+                        finish_reason: turnResult.toolCalls.length ? "tool_calls" : "stop",
                       },
-                      finish_reason: turnResult.toolCalls.length ? "tool_calls" : "stop",
-                    },
-                  ],
-                  usage: usageOf(turnResult),
-                })
+                    ],
+                    usage: usageOf(turnResult),
+                  },
+                  { headers: ignoredChatHeaders },
+                )
               } catch (errorObject) {
-                return errorResponse(errorObject)
+                return errorResponse(errorObject, { authorization: credential.authorization })
               }
             }
 
@@ -655,6 +785,23 @@ export const LingxiPlugin = async (input = {}, options = {}) => {
             const created = Math.floor(Date.now() / 1000)
             const textEncoder = new TextEncoder()
             let closed = false
+            let streamUpstreamModel = ""
+            let streamModelValue = ""
+            let streamModelLocked = false
+            const streamModelOf = (fallbackUpstreamModel = "") => {
+              if (streamModelLocked) return streamModelValue
+              const resolvedModelValue = echoedModelOf({
+                requestedModel: modelId,
+                modelCode: resolvedModelType,
+                displayName: requestedModelName,
+                currentModel: servedModelId,
+                upstreamModel: fallbackUpstreamModel || streamUpstreamModel,
+              })
+              if (!resolvedModelValue) return ""
+              streamModelValue = resolvedModelValue
+              streamModelLocked = true
+              return streamModelValue
+            }
             const stream = new ReadableStream({
               async start(streamController) {
                 const writeText = (textChunk) => {
@@ -666,20 +813,38 @@ export const LingxiPlugin = async (input = {}, options = {}) => {
                   }
                 }
                 const send = (frameObject) => writeText(`data: ${JSON.stringify(frameObject)}\n\n`)
-                const chunk = (deltaObject, finishReason = null) =>
+                let roleSent = false
+                const sendRoleChunk = () => {
+                  if (roleSent) return
+                  roleSent = true
                   send({
                     id: messageId,
                     object: "chat.completion.chunk",
                     created,
-                    model: modelId,
+                    model: streamModelOf(),
+                    choices: [{ index: 0, delta: { role: "assistant", content: "" }, finish_reason: null }],
+                  })
+                }
+                const sendChunk = (deltaObject, finishReason = null) => {
+                  sendRoleChunk()
+                  send({
+                    id: messageId,
+                    object: "chat.completion.chunk",
+                    created,
+                    model: streamModelOf(),
                     choices: [{ index: 0, delta: deltaObject, finish_reason: finishReason }],
                   })
+                }
 
                 try {
-                  chunk({ role: "assistant", content: "" })
+                  if (servedModelId) sendRoleChunk()
                   const turnResult = await callTurn({
-                    onDelta: (textDelta) => chunk({ content: textDelta }),
-                    onReasoning: (reasoningDelta) => chunk({ reasoning_content: reasoningDelta }),
+                    onModel: (upstreamModel) => {
+                      streamUpstreamModel = upstreamModel
+                    },
+                    onDelta: (textDelta) => sendChunk({ content: textDelta }),
+                    onReasoning: (reasoningDelta) =>
+                      sendChunk({ reasoning_content: reasoningDelta, reasoning: reasoningDelta }),
                   })
                   const failure = turnFailure(turnResult)
                   if (failure) {
@@ -695,12 +860,12 @@ export const LingxiPlugin = async (input = {}, options = {}) => {
                       }))
                       send(errorPayload)
                     } else {
-                      if (imageAnswer) chunk({ content: imageAnswer.content })
+                      if (imageAnswer) sendChunk({ content: imageAnswer.content })
                       else if (!turnResult.emitted && turnResult.text && turnResult.toolCalls.length === 0) {
-                        chunk({ content: turnResult.text })
+                        sendChunk({ content: turnResult.text })
                       }
                       turnResult.toolCalls.forEach((toolCall, toolIndex) =>
-                        chunk({
+                        sendChunk({
                           tool_calls: [
                             {
                               index: toolIndex,
@@ -711,20 +876,20 @@ export const LingxiPlugin = async (input = {}, options = {}) => {
                           ],
                         }),
                       )
-                      chunk({}, turnResult.toolCalls.length ? "tool_calls" : "stop")
+                      sendChunk({}, turnResult.toolCalls.length ? "tool_calls" : "stop")
                     }
                   }
                   send({
                     id: messageId,
                     object: "chat.completion.chunk",
                     created,
-                    model: turnResult.model || modelId,
+                    model: streamModelOf(turnResult.model),
                     choices: [],
                     usage: usageOf(turnResult),
                   })
                   writeText("data: [DONE]\n\n")
                 } catch (errorObject) {
-                  const mappedResponse = errorResponse(errorObject)
+                  const mappedResponse = errorResponse(errorObject, { authorization: credential.authorization })
                   const errorPayload = await mappedResponse.json().catch(() => ({
                     error: { message: String(errorObject?.message || errorObject) },
                   }))
@@ -748,6 +913,7 @@ export const LingxiPlugin = async (input = {}, options = {}) => {
                 "content-type": "text/event-stream; charset=utf-8",
                 "cache-control": "no-cache",
                 connection: "keep-alive",
+                ...ignoredChatHeaders,
               },
             })
           },
@@ -762,7 +928,10 @@ export const LingxiPlugin = async (input = {}, options = {}) => {
           try {
             failureMessage = JSON.parse(failureText)?.error?.message || ""
           } catch {}
-          return withExportAction({ error: failureMessage || "灵犀令牌不可用，请重新登录", signIn: "expired" })
+          return withExportAction(
+            { error: failureMessage || "灵犀令牌不可用，请重新登录", signIn: "expired" },
+            { includeCredentials: resolveIncludeCredentials({ options }) },
+          )
         }
         const activeCredential = credentialState.credential
         const expired = isExpired(activeCredential)
@@ -779,18 +948,27 @@ export const LingxiPlugin = async (input = {}, options = {}) => {
           if (memberPlan) planName = memberPlan
         } catch {}
 
-        return withExportAction({
-          ...(planName ? { plan: planName } : {}),
-          user: accountLabel(activeCredential) || undefined,
-          signIn: expired ? "expired" : "kept",
-          windows: tokenWindows,
-        })
+        return withExportAction(
+          {
+            ...(planName ? { plan: planName } : {}),
+            user: accountLabel(activeCredential) || undefined,
+            signIn: expired ? "expired" : "kept",
+            windows: tokenWindows,
+          },
+          { includeCredentials: resolveIncludeCredentials({ options }) },
+        )
       },
 
       async action(_getAuth, _provider, { id: actionId } = {}) {
         if (actionId !== EXPORT_ACTION_ID) return { message: `未知动作：${String(actionId ?? "")}` }
         try {
-          return exportAccountsMessage({ providers: [PROVIDER], home: options.homeDirectory })
+          const includeCredentials = resolveIncludeCredentials({ options })
+          return exportAccountsMessage({
+            providers: [PROVIDER],
+            home: options.homeDirectory,
+            options,
+            includeCredentials,
+          })
         } catch (error) {
           return { message: `导出失败：${String(error?.message ?? error).slice(0, 280)}` }
         }
@@ -801,17 +979,25 @@ export const LingxiPlugin = async (input = {}, options = {}) => {
       id: PROVIDER,
 
       async models(_provider, { auth } = {}) {
+        if (!readRawCredential(auth)) return fallbackModels()
         const credentialState = credentialOf(auth)
-        if (!credentialState.ok) return fallbackModels()
-        if (isExpired(credentialState.credential)) {
-          throw Object.assign(new Error("灵犀令牌已过期：重新登录云盘，粘一条新的 Basic 令牌"), { signIn: "expired" })
+        if (!credentialState.ok) {
+          throw Object.assign(new Error("灵犀令牌已过期或不可用：重新登录云盘，粘一条新的 Basic 令牌"), {
+            signIn: "expired",
+          })
         }
         try {
           const models = await accountModels({ authorization: credentialState.credential.authorization })
           const catalog = fromAccountConfig({ models })
-          return Object.keys(catalog).length ? catalog : fallbackModels()
-        } catch {
-          return fallbackModels()
+          if (!Object.keys(catalog).length) throw new Error("账号目录没有可用模型")
+          return catalog
+        } catch (errorObject) {
+          if (isCredentialFailure(errorObject)) {
+            throw Object.assign(new Error(String(errorObject?.message || "灵犀令牌失效：重新登录云盘")), {
+              signIn: "expired",
+            })
+          }
+          throw errorObject
         }
       },
     },

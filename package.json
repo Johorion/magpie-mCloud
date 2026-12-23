@@ -1,6 +1,6 @@
 {
   "name": "@johorion/magpie-mcloud",
-  "version": "0.1.25",
+  "version": "0.1.26",
   "description": "magpie provider for 中国移动云盘「灵犀」AI：一条 Basic 令牌即可用，流式对话、视觉与文档、文生图、工具调用（提示词约定 + 标准 tool_calls）。",
   "type": "module",
   "main": "./index.mjs",
@@ -10,7 +10,9 @@
     "src/",
     "tools/",
     "docs/",
+    "assets/",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE"
   ],
   "keywords": [
@@ -49,6 +51,10 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Johorion/magpie-mCloud.git"
+    "url": "git+https://github.com/johorion/magpie-MCloud.git"
+  },
+  "homepage": "https://github.com/johorion/magpie-MCloud#readme",
+  "bugs": {
+    "url": "https://github.com/johorion/magpie-MCloud/issues"
   }
 }

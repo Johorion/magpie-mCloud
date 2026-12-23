@@ -84,6 +84,52 @@ test("秒传：只 create，不 PUT 也不 complete", async () => {
   assert.deepEqual(callDescriptions, ["POST /hcy/file/create"])
 })
 
+test("complete 失败：不静默吞也不写成功缓存，恢复后重新上传成功", async () => {
+  const completeFailureToken = basicToken({ secret: "uploadCompleteFail" })
+  const completeFailureBuffer = Buffer.from("complete-failure-content")
+  fakeUpstream.setUploadRapid(false)
+  fakeUpstream.setCompleteDown(true)
+  try {
+    const uploadCountBefore = fakeUpstream.uploads().length
+    await assert.rejects(
+      () => uploadToCloud({ authorization: completeFailureToken, buffer: completeFailureBuffer, mime: "text/plain" }),
+      /文件上传完成确认失败/,
+    )
+    const failedCallDescriptions = fakeUpstream
+      .uploads()
+      .slice(uploadCountBefore)
+      .map((requestRecord) => `${requestRecord.method} ${requestRecord.path}`)
+    assert.ok(failedCallDescriptions.includes("POST /hcy/file/complete"))
+
+    fakeUpstream.setCompleteDown(false)
+    const uploadCountBeforeRetry = fakeUpstream.uploads().length
+    const recoveredUpload = await uploadToCloud({
+      authorization: completeFailureToken,
+      buffer: completeFailureBuffer,
+      mime: "text/plain",
+    })
+    assert.equal(recoveredUpload.fileId, "f-test-1")
+    assert.equal(recoveredUpload.rapid, false, "失败没有写缓存，恢复后要重新三步上传")
+    const retriedCallDescriptions = fakeUpstream
+      .uploads()
+      .slice(uploadCountBeforeRetry)
+      .map((requestRecord) => `${requestRecord.method} ${requestRecord.path}`)
+    assert.ok(retriedCallDescriptions.includes("POST /hcy/file/create"))
+    assert.ok(retriedCallDescriptions.includes("POST /hcy/file/complete"))
+
+    const uploadCountAfterRecovery = fakeUpstream.uploads().length
+    const cachedUpload = await uploadToCloud({
+      authorization: completeFailureToken,
+      buffer: completeFailureBuffer,
+      mime: "text/plain",
+    })
+    assert.equal(cachedUpload.rapid, true)
+    assert.equal(fakeUpstream.uploads().length, uploadCountAfterRecovery)
+  } finally {
+    fakeUpstream.setCompleteDown(false)
+  }
+})
+
 test("端到端：图片消息 → 上传 → 对话请求里挂 attachmentTypeList:[3]", async () => {
   const imageMessageToken = basicToken({ secret: "uploadImageMessage" })
   fakeUpstream.setUploadRapid(false)
@@ -241,7 +287,7 @@ test("模型能力：声明了附件能力", async () => {
   const hooks = await LingxiPlugin({})
   const cfg = {}
   hooks.config(cfg)
-  const modelEntry = cfg.provider.mcloud.models["huoshan_deepseek_v4_1_flash"]
+  const modelEntry = cfg.provider.mcloud.models["deepseek-v4.1-flash-1017"]
   assert.equal(modelEntry.capabilities.attachment, true)
   assert.deepEqual(modelEntry.modalities.input, ["text", "image"])
 })
@@ -257,6 +303,27 @@ test("附件 URL 拒绝内网", async () => {
   assert.equal(calls, 0)
 })
 
+test("附件 URL 拒绝回环、未指定地址与 IPv4 映射地址", async () => {
+  let calls = 0
+  const fetchImpl = async () => {
+    calls += 1
+    return new Response("x")
+  }
+  for (const blockedUrl of [
+    "http://localhost/a.png",
+    "http://localhost./a.png",
+    "http://127.0.0.1:3425/a.png",
+    "http://127.1.2.3/a.png",
+    "http://[::1]:3425/a.png",
+    "http://0.0.0.0/a.png",
+    "http://[::]/a.png",
+    "http://[::ffff:127.0.0.1]/a.png",
+  ]) {
+    await assert.rejects(() => readAttachmentSource(blockedUrl, { fetchImpl }), /内网|本机/, blockedUrl)
+  }
+  assert.equal(calls, 0)
+})
+
 test("附件重定向到内网被拒绝", async () => {
   let calls = 0
   const fetchImpl = async () => {
@@ -267,7 +334,97 @@ test("附件重定向到内网被拒绝", async () => {
   assert.equal(calls, 1)
 })
 
+test("附件重定向到回环被拒绝", async () => {
+  let calls = 0
+  const fetchImpl = async () => {
+    calls += 1
+    return new Response(null, { status: 302, headers: { location: "http://127.0.0.1:3425/a.png" } })
+  }
+  await assert.rejects(() => readAttachmentSource("https://example.com/a.png", { fetchImpl }), /内网|本机/)
+  assert.equal(calls, 1)
+})
+
 test("附件超过上限被拒绝", async () => {
   const fetchImpl = async () => new Response("x", { headers: { "content-length": String(33 * 1024 * 1024) } })
   await assert.rejects(() => readAttachmentSource("https://example.com/a.png", { fetchImpl }), /上限/)
+})
+
+test("上传边界：空内容直接报错，不发请求", async () => {
+  let calls = 0
+  const fetchImpl = async () => {
+    calls += 1
+    return new Response("{}", { status: 200 })
+  }
+  await assert.rejects(
+    () => uploadToCloud({ authorization: "Basic upload-empty-content", buffer: Buffer.alloc(0), fetchImpl }),
+    /空的/,
+  )
+  assert.equal(calls, 0)
+})
+
+test("上传边界：create 既非秒传也没给 uploadUrl → 明确报错", async () => {
+  const fetchImpl = async () =>
+    new Response(JSON.stringify({ success: true, data: { fileId: "f-no-url" } }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    })
+  await assert.rejects(
+    () => uploadToCloud({ authorization: "Basic upload-no-url", buffer: Buffer.from("no-url-content"), fetchImpl }),
+    /没给 uploadUrl/,
+  )
+})
+
+test("上传边界：PUT 成功但始终没有 fileId → 明确报错，不写缓存", async () => {
+  let callCount = 0
+  const fetchImpl = async (requestUrl, init) => {
+    callCount += 1
+    if (String(requestUrl).includes("/hcy/file/create")) {
+      return new Response(
+        JSON.stringify({
+          success: true,
+          data: { uploadId: "up-missing-file", partInfos: [{ partNumber: 1, uploadUrl: "https://upload.example.test/missing-file" }] },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      )
+    }
+    if (init?.method === "PUT") return new Response("ok", { status: 200 })
+    throw new Error(`意外请求：${requestUrl}`)
+  }
+  await assert.rejects(
+    () => uploadToCloud({ authorization: "Basic upload-no-fileid", buffer: Buffer.from("missing-file-id-content"), fetchImpl }),
+    /没给 fileId/,
+  )
+  assert.equal(callCount, 2)
+})
+
+test("上传边界：PUT 失败文案带状态码并脱敏，不写成功缓存", async () => {
+  const uploadBuffer = Buffer.from("put-failure-content")
+  let callCount = 0
+  const fetchImpl = async (requestUrl, init) => {
+    callCount += 1
+    if (String(requestUrl).includes("/hcy/file/create")) {
+      return new Response(
+        JSON.stringify({
+          success: true,
+          data: { fileId: "f-put-fail", uploadId: "up-put-fail", partInfos: [{ partNumber: 1, uploadUrl: "https://upload.example.test/put-fail" }] },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      )
+    }
+    if (init?.method === "PUT") {
+      return new Response("upload denied Basic YWJjZGVmZ2hpamtsbW5vcA== for 13800138000", { status: 500 })
+    }
+    throw new Error(`意外请求：${requestUrl}`)
+  }
+  await assert.rejects(
+    () => uploadToCloud({ authorization: "Basic upload-put-fail", buffer: uploadBuffer, fetchImpl }),
+    (putFailure) => {
+      assert.match(putFailure.message, /文件内容上传失败：HTTP 500/)
+      assert.ok(!putFailure.message.includes("YWJjZGVmZ2hpamtsbW5vcA=="), "PUT 失败文案不能带出令牌")
+      assert.ok(!putFailure.message.includes("13800138000"), "PUT 失败文案不能带出完整手机号")
+      assert.match(putFailure.message, /\[REDACTED\]/)
+      return true
+    },
+  )
+  assert.equal(callCount, 2)
 })

@@ -1,5 +1,129 @@
 # CHANGELOG
 
+## 0.1.26 — 2026-12-23 公开发布
+
+改了什么：
+- 以 0.1.25-local.20261218-r7 快照为基线发布 0.1.26；功能与 0.1.25 相同，含 r2–r7 的全部修复。
+- `package.json`：包名改为 `@johorion/magpie-mcloud`，仓库、主页与问题链接指向 `github.com/johorion/magpie-MCloud`；去掉 `author` 字段与 `NOTICE.md` 打包项。
+- `README.md`：改为公开说明，安装命令改为 `magpie plugin add github:johorion/magpie-MCloud`；移除私有仓库说明、来源记录引用与补丁集说明。
+- 移除 `NOTICE.md`；`registry-entry.json` 的包名同步。
+
+怎么验证：
+- `node --test`：338 项全部通过，0 失败，0 skipped，exit 0。
+- `node tools/check.mjs`：18 项全部通过，exit 0。
+
+## 0.1.25-local.20261218-r7 — 2026-12-18 定点修复（全禁用不回退 last-good、无尾换行 SSE、enable:false、Seedream 限制）
+
+改了什么：
+- last-good 与显式禁用（`src/account.mjs`、`src/models.mjs`）：`accountModels` 收集本次明确禁用集合（聊天 + 图片，字段 `enabled`/`enable`/`disabled`/`available`/`unavailable`，布尔值 trim/lower、字段名大小写兼容）；上游 200 但全部模型禁用时标记 `allModelsDisabled` 并抛 403，不回退旧目录；仅上游故障回退 last-good（`stale`），回退保留本次明确禁用集合并从 stale 目录剔除禁用项，全部被禁用则抛错；`fromAccountConfig` 再读取目录携带的 `disabledModels`/`disabledImageModels` 过滤，`provider.models` 与 loader（聊天 404、图片 400）继续本地拦截禁用模型。
+- SSE 无尾换行（`src/protocol.mjs`、`src/chat.mjs`）：`readSse` 的 done 分支处理 `lineBuffer` 后清空并 flush decoder，避免无尾换行纯文本/JSON/SSE 被处理两次导致文本与 usage 翻倍；缺 content-type 或 `text/plain` 响应按 SSE/JSON/纯文本分类，JSON 与纯文本单次处理，`data:`/`:` 开头普通文本不被误判为 SSE，纯文本不追加 `[DONE]`，usage 不变。
+- 公开模型与文档：`isModelExplicitlyDisabled` 补 `enable:false`；复核 Seedream 公开 id/显示名与 raw id 子串重叠，无法在不破坏兼容下消除，保留并在测试与文档明确记为未验证限制（不猜宿主规则改动）；README、`docs/parity.md`、`docs/protocol.md` 同步（修复前实际测试 325 项，原文档写 318）。
+- 测试：新增 `tests/plugin-r6.test.mjs` 缺 content-type 无尾换行与 fake-upstream last-good 全禁用/部分故障回归；`tests/account.test.mjs` 增全禁用与部分故障回退；`tests/protocol.test.mjs` 增无尾换行只回调一次与响应分类；`tests/plugin-r5.test.mjs` 增 Seedream 重叠限制记录。
+
+怎么验证：
+- `npm test`：333 项全部通过，0 失败，0 skipped，exit 0（修复前基线 325 项 + 新增 8 项）。
+- `npm run check`：18 项全部通过，exit 0。
+- 证据档位：单元/端到端 mock 实跑 + 静态审查；未重载插件，实机未验证。
+
+未验证：
+- 未执行 magpie 命令、未同步安装目录、未重启网关、未发真实上游请求。
+- Seedream 显示名与公开 id 含上游 raw id 子串，在宿主 rawId/tell 规则下的实际展示未验证。
+
+## 0.1.25-local.20261218-r6 — 2026-12-18 上下文 tag/1M 归一、账号可用性过滤与回显公开 id 统一
+
+改了什么：
+- 上下文与 tag（`src/models.mjs`）：新增 `CONTEXT_MILLION`、`MODEL_TAG_MAX_LENGTH`、`contextTagOf`；真实上下文 ≥1,000,000 时 `limit.context` 统一写 `1000000`（前端 ctxShort 显示 1M，不写 1,048,576 变 1.0M）且不加 K tag；0 < context < 1,000,000 保留真实 `limit.context` 并写模型 `tag = Math.round(context/1000)+"K"`（800K/40K/9K），已有 tag 合并为 `上下文 · 原tag`；已有 tag（含满 1M 与图片模型分支）统一裁剪到 ≤16 字且不拆代理对；不贴可用性/营销标签；图片模型不写 limit。`limit.output` 沿用基线实测下界 32768（来源见 `docs/protocol.md` 八：2026-12-13 DeepSeek-V4.1-Flash 单轮 133346 字符、`finishReason:"stop"`，约 33k token；非上游字段），上游 `maxOutput*` 有值才用上游值，否则仅在 context ≥ 32768 时回退写 32768（九天不写）。
+- 公开 id 与显示名：`PUBLIC_MODEL_IDENTITIES` 扩展到全部 13 聊天 + 1 可路由图片模型；新增干净 slug `qwen3.8-max/flash`、`qwen3.7-plus`、`qwen3.6-plus`、`qwen3.5-plus`、`deepseek-v4-pro/flash`、`doubao-2.0-lite/mini`、`glm-5.2`，`jiutian` 稳定显示名 `Jiutian 九天大模型`，Seedream 目录 id `Seedream-5.0-flash-image` 显示名 `Seedream-5.0-flash Image`；显示名均包含公开 id 字母数字串（前端不触发 rawId）；旧 code 与旧 description 作请求别名；`modelRequestMatches`/`apiModelIdOf` 改为大小写与标点容错并覆盖全部模型。`paid:false` 映射 `free:true`，`tokenRatio` 正数才写 `rate`。
+- 可用性（`src/account.mjs`、`index.mjs`、`src/models.mjs`）：`agent/list.modelList` 非空优先；缺失、为空或过滤后无有效条目时回退 `config/get.modelList`；两路用 `Promise.allSettled`，`config/get` 失败不拖垮 `agent/list` 聊天白名单；两路都没有可用模型且无错误才报 502；`fromAccountConfig` 与 `accountModels` 过滤未实测可路由图片模型（`Wan2.7-Image` 不列，请求仍返回 501；图片过滤为空不回退未验证条目）；`provider.models` 仅无凭据时返回兜底表，有凭据鉴权失败抛 `signIn: "expired"`，上游故障用 last-good 或抛错，不再用静态表掩盖账号限制。
+- 回显（`src/models.mjs`、`index.mjs`）：`echoedModelOf` 始终改写为请求/解析/当前模型的公开 id，绝不透传上游 raw id 或未知值；流式首个 role 帧、delta/reasoning/tool 帧、收尾 usage 帧与非流式 JSON 全部一致；请求未带 model 时用账号当前模型公开 id；上游帧缺 `modelType` 时回退请求/当前模型公开 id，流式模型值不锁空串；按显示名/旧别名/raw `api.id`/`mcloud/` 前缀请求都归一；图片响应 `model` 统一为请求公开图片模型 id，未带请求且上游未报时省略。
+- 测试与检查：新增 `tests/plugin-r5.test.mjs`（10 项：上下文/tag 与长 tag 裁剪、全量公开身份、免费/倍率、显示名与别名回显、流中换模型/工具帧、未带 model 与缺 modelType 回退、图片响应、provider.models 鉴权/失败/last-good）；`tests/account.test.mjs` 增 4 项目录来源/过滤/错误优先级测试；更新 `tests/plugin.test.mjs`、`plugin-r2/r3/r4.test.mjs` 旧断言；`tools/check.mjs` 增至 18 项（limit/output 约束、全量身份映射、上下文 tag/1M 规则与代理对安全、图片可路由校验）。
+- 文档：README 模型表与环境/回显说明、`docs/protocol.md` 四/八/十二节、`docs/parity.md` 模型目录行同步；保留 README 顶部本地居中 logo。
+
+怎么验证：
+- `node --test`：325 项全部通过，0 失败，0 skipped，exit 0（原文档写 318，按实际校正）。
+- `node tools/check.mjs`：18 项全部通过，exit 0。
+- `node --check index.mjs`、`node --check src/*.mjs`：全部 exit 0。
+- 证据档位：单元/端到端 mock 实跑 + 静态审查；未重载插件，实机未验证。
+
+未验证：
+- 未执行 `magpie plugin off/on`、未重启网关、未 reload、未发真实上游请求；运行中的 3425 是否加载新代码未验证。
+- 未在真实账号复验：新公开 id/显示名在 magpie 前端标签与上下文徽章的渲染、`paid:false`→免费徽章的宿主显示、真实 401/500 下的 provider.models 行为。
+
+## 0.1.25-local.20261217-r5 — 2026-12-17 公开模型 id 清理与 model 回显归一（同步自安装目录）
+
+改了什么：
+- 公开模型 id 与显示名对齐：`huoshan_deepseek_v4_1_flash` → `deepseek-v4.1-flash-1017`（显示名 `DeepSeek V4.1 Flash 1017`）、`huoshan_glm_5_3` → `glm-5.3`（显示名 `GLM-5.3`）；`api.id`/`apiId` 保留上游真实 id，`fallbackModels()`、`fromAccountConfig()`、`provider.models`、`/v1/models` 与 `config()` 一律输出公开 id 与显示名；旧 id 不列在模型表，仅作请求别名。
+- 请求匹配：`src/models.mjs` 新增 `PUBLIC_MODEL_IDENTITIES`、`normalizeModelId`、`publicModelIdOf`、`publicModelNameOf`、`modelRequestMatches`；`src/account.mjs` `resolveModelType` 与 `index.mjs` 聊天/图片模型判定统一用 `modelRequestMatches`，同时接受公开 id、显示名、上游 code 与旧别名并映射回上游 code。
+- model 回显归一：`echoedModelOf` 请求先归一为目录公开 id（`publicModelIdOf(normalizeModelId(requestedModel))`），宿主传 raw api.id 或带 `mcloud/` 前缀时响应 `model` 不再露出 raw id；等价集继续识别 raw code、公开 id、显示名与别名，真实换模型或未知值原样透传；非流式与流式同规则。
+- 测试与检查：新增 `tests/plugin-r4.test.mjs`（8 项：公开 id、旧别名、显示名、回显矩阵与 `modelRequestMatches`）；`tests/plugin.test.mjs`、`tests/upload.test.mjs`、`tests/plugin-r3.test.mjs` 断言更新为公开 id；`tools/check.mjs` 新增第 16 项（公开 id 与显示名对齐、旧 id 只作别名）；`docs/protocol.md`、`docs/parity.md` 与 README 回显说明同步。
+
+怎么验证：
+- `node --test`：304 项全部通过，0 失败，0 skipped，exit 0（原 296 项 + 新增 8 项）。
+- `node tools/check.mjs`：16 项全部通过，exit 0（含公开模型 id 与显示名规则）。
+- 证据档位：单元/端到端 mock 实跑 + 静态审查；未重载插件，实机未验证。
+
+未验证：
+- 未执行 `magpie plugin off/on`、未重启网关、未 reload、未发真实上游请求；运行中的 3425 是否加载新代码未验证。
+- 宿主 magpie 前端 rawId/tell 展示规则与真实账号流式/非流式回显未在重启后的真实窗口复验。
+
+## 0.1.25-local.20261217-r4 — 2026-12-17 文档统一（bohr 风格）
+
+改了什么：
+- README 按 bohr 风格重写：居中图标头、徽章、模型分组表、选项与环境变量表、导出账号脱敏规则、文件对照与已知限制；保留全部既有事实与限制，不写本机路径。
+- 新增 `assets/icon.png`（由 `src/icon.mjs` 图标渲染，256×256）、`.gitattributes`（LF + PNG 二进制）与 `.github/workflows/test.yml`（语法检查、`node tools/check.mjs`、`node --test`）；`package.json` 补全 `repository`/`homepage`/`bugs` 字段，`files` 移除 `PROVENANCE.md` 并加入 `CHANGELOG.md`、`assets`。
+- 删除 `PROVENANCE.md`；不改插件代码、测试语义、已安装插件目录与补丁集；不执行 git commit/push。
+
+怎么验证：
+- `node --test`：296 项全部通过，0 失败，exit 0。
+- `node tools/check.mjs`：15 项全部通过，exit 0。
+- 文档改动检查：README 行数在上限内、相对链接可达、环境变量名覆盖、无真实凭据/手机号/本机路径。
+
+## 0.1.25-local.20261217-r3 — 2026-12-17 第三轮更高标准增量打磨（本地补丁）
+
+改了什么：
+- 导出账号安全（默认脱敏）：`src/export-accounts.mjs` 默认只导出脱敏元数据（手机号打码、`access`/`refresh`/`authorization` 等字段写 `[REDACTED]`、记录标 `credentialsRedacted: true`）；完整凭据仅在显式 `includeCredentials`、插件选项 `exportCredentials` 或环境变量 `MCLOUD_EXPORT_CREDENTIALS=1` 下导出，文件名区分 `credentials`，写后校验 0600（POSIX）并拒绝可被他人写入的目标目录；动作确认文案随模式切换。
+- OpenAI 参数边界：新增 `src/params.mjs`；`temperature`/`top_p`/`max_tokens`/`max_completion_tokens`/`stop` 校验类型与范围（非法 400，不打上游），合法但上游不支持的值忽略并写入响应头 `x-magpie-ignored-params`（JSON 与 SSE）；`response_format` 只接受默认文本，`json_object`/`json_schema` 明确 400；图片 `response_format` 新增支持 `url`（不下载）与 `b64_json`（默认），非法值 400；模型能力声明 `capabilities.temperature` 改为 `false`。
+- 韧性与并发：新增 `src/config.mjs` 与 `src/pacing.mjs`（按账号哈希的最小请求间隔 + 抖动，支持取消并回滚槽位，默认 0 = 关闭）；接入聊天与图片生成；`src/cooldown.mjs` 增加冷却过期清理与短时间重复命中 2 倍递增（封顶受 `MCLOUD_MAX_COOLDOWN_MS` 约束）；single-flight 对已取消 signal 不再启动共享请求；CDP 登录校验失败原因经 `redactText` 脱敏。
+- 可配置环境变量：`MCLOUD_FIRST_PACKET_TIMEOUT_MS`（60000）、`MCLOUD_STREAM_IDLE_TIMEOUT_MS`（120000）、`MCLOUD_MAX_COOLDOWN_MS`（1800000）、`MCLOUD_REQUEST_INTERVAL_MS`（0）、`MCLOUD_REQUEST_JITTER_PCT`（20）、`MCLOUD_EXPORT_CREDENTIALS`（关）；非法值回落默认。
+- 测试与检查：新增 `tests/plugin-r3.test.mjs`、`tests/pacing.test.mjs`，扩充导出、冷却、single-flight 取消、并发切换、CDP 登录、上传边界测试（262 → 296）；`tools/check.mjs` 从 12 项扩到 15 项（导出默认脱敏、环境变量文档覆盖、能力声明一致）。
+
+怎么验证：
+- `node --test`：296 项全部通过，0 失败，0 skipped，exit 0。
+- `node tools/check.mjs`：15 项全部通过，exit 0（含无注释、短名、错误码词表、文档行数上限 README 80 / parity 45 / protocol 260）。
+- 改动与新增 `.mjs` 文件 `node --check` 全部 exit 0；补丁集在 `_upstream/mcloud-0.1.25` 临时副本上实测 `git apply --check`、apply 与 `reapply.ps1` 通过。
+- 证据档位：单元/端到端 mock + 静态审查；改后未重载插件。
+
+未验证：
+- 未执行 `magpie plugin off/on`、未重启网关、未 reload、未发真实上游请求；运行中的 3425 是否加载新代码未验证。
+- 未在真实账号复测：`response_format` 行为、`x-magpie-ignored-params` 宿主处理、图片 `response_format=url` 的签名地址可用性、真实节流/冷却递增/429 Retry-After、环境变量超时在长流上的表现、导出完整凭据时的 Windows ACL 实际效果。
+- 上游仓库 404 与 `plugins.json` `autoUpdate` 状态未在本轮改动（需主会话决定）。
+
+## 0.1.25-local.20261217-r2 — 2026-12-17 第二轮深度打磨（本地补丁）
+
+改了什么：
+- 图片模型归属（P0）：`/v1/images/generations` 不再回显请求模型。只允许已实测可路由的账号默认生图模型别名；`Wan2.7-Image` 等未验证图片模型返回 501 `not_implemented` 且不发上游；响应 `model` 只写上游 `flowResult.modelType`，上游没报就不写。
+- 流式 model 回显（P0）：delta 帧、收尾 usage 帧与非流式统一走 `echoedModelOf`：仅当 `flowResult.modelType` 与请求等价（目录 id/code/显示名）时回显请求的 magpie model id；真实换模型或未知值透传上游实际值；按显示名请求时帧间一致。
+- 401 登录失效（P0）：`jsonError` 支持自定义 headers；所有 401（`01000002` / `01000005` / 本地过期 / 未登录）统一带 `X-Magpie-Sign-In: expired`。
+- 模型切换竞态（P0）：`src/account.mjs` 新增 `runWithAccountModel` 账号级读写闸门（决策互斥 + 在途轮次 + 排空等待 + 队列内二次检查）；冷启动同模型 N 路并发只切一次并并行执行，不同模型先排空在途轮次再切换，互不串味。
+- 错误与冷却（P1）：`UpstreamError` 保留响应头；429 读取/透传 `Retry-After`（秒数与 HTTP 日期均支持，超大值不原地等待）与 `x-ratelimit-*`；新增 `src/cooldown.mjs` 按账号哈希冷却（429 按 Retry-After、402 30 分钟、风控 403 10 分钟，封顶 30 分钟），冷却期内返回 429 `account_cooldown`；403 拆 `risk_control` / `content_filtered` / `permission_denied` 并附中文提示；`AbortError` 映射 499 `request_aborted`。
+- 脱敏（P1）：新增 `src/redact.mjs`（Basic/Bearer/JWT/Key/手机号/mobile 组合/字段名）；应用到错误文案、`UpstreamError.body`、上游响应摘要与登录失败原因。
+- 流式与超时（P1）：SSE 由 300 秒整请求硬上限改为首包 60 秒 + 空闲 120 秒超时；`readSse` 支持多行 `data:` 拼接，收到 `finishReason:stop` / `isTypeWriteEnd` / `[DONE]` 后立即停止并取消 reader；JSON 与 SSE 同时写 `reasoning_content` 与 `reasoning`。
+- 目录缓存（P1）：`ensureUserId` / `accountModels` 加 single-flight（按账号+令牌 SHA-256 哈希键，Map 不存明文令牌）与 last-good 快照（TTL 过期后上游失败先回旧目录并标 `stale`，失败不缓存）；缓存键哈希化。
+- 上传与登录（P1）：`upload.mjs` complete 失败不再吞错、不写成功缓存；CDP 登录新增 `createLoginCandidateGate` 候选去重与 2/4/8/15 秒退避（`waitForLogin` 使用）。
+- 文档：README 补模型表、文件对照、已知限制与验收命令；更新 `docs/protocol.md` 与 `docs/parity.md`。
+
+怎么验证：
+- `node --test`：262 项全部通过，0 失败，exit 0（新增覆盖：图片模型 501/如实 model、流式换模型/显示名/未知透传、reasoning 双写、401 头、429 Retry-After 与冷却、403 三分类、AbortError、脱敏、SSE 多行/停读/超时、single-flight/last-good/哈希键、模型闸门并发、complete 失败、CDP 候选退避）。
+- `node tools/check.mjs`：12 项全部通过，exit 0（含无注释、短名、错误码词表、文档行数上限）。
+- 改动与新增 `.mjs` 文件 `node --check` 全部 exit 0；补丁集在 `_upstream/mcloud-0.1.25` 临时副本上实测 `git apply --check`、apply 与 `reapply.ps1` 通过。
+- 证据档位：单元/端到端 mock + 静态审查；改后未重载插件。
+
+未验证：
+- 未执行 `magpie plugin off/on`、未重启网关、未发真实上游请求；运行中的 3425 是否加载新代码未验证。
+- 未在真实账号复测 `Wan2.7-Image` 501、真实 429/403 文案与冷却、`X-Magpie-Sign-In` 在宿主的实际效果、SSE 空闲超时与长流、`upload complete` 失败后的云盘清理行为。
+- 导出账号仍为明文下载（保留现状，仅确认+0600+ACL 提示），未做加密改造。
+- 上游 404 与 `plugins.json` 的 `autoUpdate` 状态未在本轮改动（需主会话决定）。
+
 ## 0.1.25 — 2026-12-16 工具结果图片迁移测试与真实复测
 
 - 修复 `src/tools.mjs` 两处过短局部变量名（`id` → `expectedRequestId`），`node tools/check.mjs` 全部通过。

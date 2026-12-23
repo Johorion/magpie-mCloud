@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 
-import { appendDelta, parseFrame, readSse } from "../src/protocol.mjs"
+import { appendDelta, classifyResponseText, parseFrame, readSse } from "../src/protocol.mjs"
 
 const upstreamFrame = (outContent, extra = {}) =>
   JSON.stringify({ success: true, data: { flowResult: { outContent, ...extra }, sessionId: "s", dialogueId: "d" } })
@@ -72,4 +72,136 @@ test("readSse 跨包切帧、丢心跳", async () => {
   const receivedPayloads = []
   await readSse(responseBody, (ssePayload) => receivedPayloads.push(ssePayload))
   assert.deepEqual(receivedPayloads, ['{"a":1}', '{"b":2}', "[DONE]"])
+})
+
+test("readSse：多行 data: 拼成一个 JSON 负载", async () => {
+  const textEncoder = new TextEncoder()
+  const responseBody = new ReadableStream({
+    start(controller) {
+      controller.enqueue(textEncoder.encode('data: {"a":\ndata: 1}\n\n'))
+      controller.close()
+    },
+  })
+  const receivedPayloads = []
+  await readSse(responseBody, (ssePayload) => receivedPayloads.push(ssePayload))
+  assert.equal(receivedPayloads.length, 1)
+  assert.deepEqual(JSON.parse(receivedPayloads[0]), { a: 1 })
+})
+
+test("readSse：[DONE] 之后立刻停止并取消 reader，不等连接关闭", async () => {
+  const textEncoder = new TextEncoder()
+  let cancelCalled = false
+  const responseBody = new ReadableStream({
+    start(controller) {
+      controller.enqueue(textEncoder.encode('data: [DONE]\n\ndata: {"after":1}\n\n'))
+    },
+    cancel() {
+      cancelCalled = true
+    },
+  })
+  const receivedPayloads = []
+  await readSse(responseBody, (ssePayload) => receivedPayloads.push(ssePayload))
+  assert.deepEqual(receivedPayloads, ["[DONE]"])
+  assert.equal(cancelCalled, true)
+})
+
+test("readSse：回调返回 true（frame.done）后停止并取消 reader", async () => {
+  const textEncoder = new TextEncoder()
+  let cancelCalled = false
+  const responseBody = new ReadableStream({
+    start(controller) {
+      controller.enqueue(textEncoder.encode('data: {"n":1}\n\ndata: {"n":2}\n\n'))
+    },
+    cancel() {
+      cancelCalled = true
+    },
+  })
+  const receivedPayloads = []
+  await readSse(responseBody, (ssePayload) => {
+    receivedPayloads.push(ssePayload)
+    return ssePayload.includes('"n":1')
+  })
+  assert.deepEqual(receivedPayloads, ['{"n":1}'])
+  assert.equal(cancelCalled, true)
+})
+
+test("readSse：空闲超时抛 504 TimeoutError 并取消 reader", async () => {
+  const textEncoder = new TextEncoder()
+  let cancelCalled = false
+  const responseBody = new ReadableStream({
+    start(controller) {
+      controller.enqueue(textEncoder.encode('data: {"a":1}\n\n'))
+    },
+    cancel() {
+      cancelCalled = true
+    },
+  })
+  const caughtError = await readSse(responseBody, () => {}, { idleTimeoutMs: 30 }).then(
+    () => null,
+    (error) => error,
+  )
+  assert.equal(caughtError?.name, "TimeoutError")
+  assert.equal(caughtError?.status, 504)
+  assert.match(caughtError?.message, /没有新数据/)
+  assert.equal(cancelCalled, true)
+})
+
+test("readSse：无尾换行的纯文本只回调一次，文本不翻倍", async () => {
+  const textEncoder = new TextEncoder()
+  const responseBody = new ReadableStream({
+    start(controller) {
+      controller.enqueue(textEncoder.encode("直接回答"))
+      controller.close()
+    },
+  })
+  const receivedPayloads = []
+  await readSse(responseBody, (ssePayload) => receivedPayloads.push(ssePayload))
+  assert.deepEqual(receivedPayloads, ["直接回答"])
+})
+
+test("readSse：无尾换行的 JSON 与 data: SSE 负载各只回调一次", async () => {
+  const textEncoder = new TextEncoder()
+  const payloadText = JSON.stringify({ success: true, data: { flowResult: { outContent: "一次" } } })
+  const bodyOfText = (rawText) =>
+    new ReadableStream({
+      start(controller) {
+        controller.enqueue(textEncoder.encode(rawText))
+        controller.close()
+      },
+    })
+  for (const rawText of [payloadText, `data: ${payloadText}`]) {
+    const receivedPayloads = []
+    await readSse(bodyOfText(rawText), (ssePayload) => receivedPayloads.push(ssePayload))
+    assert.deepEqual(receivedPayloads, [payloadText], rawText)
+  }
+})
+
+test("classifyResponseText：区分 SSE、JSON 与 data:/: 开头纯文本", () => {
+  const payloadText = JSON.stringify({ success: true, data: { flowResult: { outContent: "一次" } } })
+  assert.equal(classifyResponseText(`data: ${payloadText}`), "sse")
+  assert.equal(classifyResponseText("data: [DONE]"), "sse")
+  assert.equal(classifyResponseText(payloadText), "json")
+  assert.equal(classifyResponseText("data: 普通文本"), "plain")
+  assert.equal(classifyResponseText(": 普通文本"), "plain")
+  assert.equal(classifyResponseText("普通文本"), "plain")
+  assert.equal(classifyResponseText(""), "empty")
+})
+
+test("readSse：首包超时先触发，不等空闲超时", async () => {
+  let cancelCalled = false
+  const silentBody = new ReadableStream({
+    cancel() {
+      cancelCalled = true
+    },
+  })
+  const startAt = Date.now()
+  const caughtError = await readSse(silentBody, () => {}, { firstPacketTimeoutMs: 30, idleTimeoutMs: 5_000 }).then(
+    () => null,
+    (error) => error,
+  )
+  const elapsedMs = Date.now() - startAt
+  assert.equal(caughtError?.name, "TimeoutError")
+  assert.ok(elapsedMs < 500, `首包超时应很快触发，实际 ${elapsedMs}ms`)
+  assert.match(caughtError?.message, /没有新数据/)
+  assert.equal(cancelCalled, true)
 })

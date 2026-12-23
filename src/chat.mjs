@@ -1,5 +1,11 @@
-import { UpstreamError, postChat } from "./api.mjs"
+import {
+  UpstreamError,
+  configuredFirstPacketTimeoutMs,
+  configuredStreamIdleTimeoutMs,
+  postChat,
+} from "./api.mjs"
 import { DEFAULT_BUDGET, DEFAULT_HISTORY_BUDGET, buildPromptText, buildTurnPayload } from "./prompt.mjs"
+import { redactSummary, redactText } from "./redact.mjs"
 import {
   IMAGE_COMMAND,
   OVER_LIMIT_CODE,
@@ -7,7 +13,7 @@ import {
   appendDelta,
   commandLabelOf,
   parseFrame,
-  readSse,
+  readResponseStream,
 } from "./protocol.mjs"
 import { createMarkerSplitter, escapeToolMarkup, extractToolCalls, hasToolMarker, randomRequestId, toolCallReminder } from "./tools.mjs"
 
@@ -39,17 +45,18 @@ export async function errorFromResponse(upstreamResponse) {
   try {
     errorBodyJson = JSON.parse(errorBodyText)
   } catch {}
-  const message = String(
+  const rawMessage = String(
     errorBodyJson?.message ||
       errorBodyJson?.msg ||
       errorBodyJson?.error?.message ||
       errorBodyText.slice(0, 300) ||
       `HTTP ${upstreamResponse.status}`,
   )
-  return new UpstreamError(message, {
+  return new UpstreamError(redactSummary(rawMessage, 300), {
     status: upstreamResponse.status,
     code: String(errorBodyJson?.code || ""),
-    body: errorBodyText.slice(0, 2000),
+    body: redactText(errorBodyText.slice(0, 2000)),
+    headers: upstreamResponse.headers,
   })
 }
 
@@ -89,6 +96,9 @@ export async function runTurn(opts) {
     fetchImpl = fetch,
     onDelta = () => {},
     onReasoning = () => {},
+    onModel = () => {},
+    idleTimeoutMs = configuredStreamIdleTimeoutMs(),
+    firstPacketTimeoutMs = configuredFirstPacketTimeoutMs(),
   } = opts
 
   let budget = Number(opts.budget) || DEFAULT_BUDGET
@@ -113,9 +123,10 @@ export async function runTurn(opts) {
       attachment,
       signal,
       fetchImpl,
+      timeoutMs: firstPacketTimeoutMs,
     })
 
-    const contentType = upstreamResponse.headers.get("content-type") || ""
+    const contentType = (upstreamResponse.headers.get("content-type") || "").toLowerCase()
     if (!upstreamResponse.ok || contentType.includes("application/json"))
       throw await errorFromResponse(upstreamResponse)
     if (!upstreamResponse.body) {
@@ -149,14 +160,31 @@ export async function runTurn(opts) {
       heldOutput = ""
     }
 
-    await readSse(upstreamResponse.body, (framePayload) => {
+    const applyTextDelta = (textDelta) => {
+      if (!textDelta) return
+      accumulatedText = appendDelta(accumulatedText, textDelta)
+      const deltaText = splitter.push(accumulatedText)
+      if (!deltaText) return
+      if (!holdsToolOutput && !holdBody) {
+        emitted = true
+        onDelta(deltaText)
+      } else {
+        heldOutput += deltaText
+        if (!holdBody && heldOutput.length >= HELD_OUTPUT_LIMIT) flushHeldOutput()
+      }
+    }
+
+    const handleFramePayload = (framePayload) => {
       const frame = parseFrame(framePayload)
-      if (!frame || frame.skip) return
+      if (!frame || frame.skip) return frame?.done === true
       if (frame.error) {
         error = frame.error
         code = frame.code || ""
       }
-      if (frame.model) model = frame.model
+      if (frame.model && frame.model !== model) {
+        model = frame.model
+        onModel(model)
+      }
       if (frame.sessionId) resolvedSessionId = frame.sessionId
       if (frame.command) command = frame.command
       if (frame.subCommand) subCommand = frame.subCommand
@@ -173,20 +201,14 @@ export async function runTurn(opts) {
         reasoning = appendDelta(reasoning, frame.reasoning)
         onReasoning(frame.reasoning)
       }
-      if (frame.text) {
-        accumulatedText = appendDelta(accumulatedText, frame.text)
-        const deltaText = splitter.push(accumulatedText)
-        if (deltaText) {
-          if (!holdsToolOutput && !holdBody) {
-            emitted = true
-            onDelta(deltaText)
-          } else {
-            heldOutput += deltaText
-            if (!holdBody && heldOutput.length >= HELD_OUTPUT_LIMIT) flushHeldOutput()
-          }
-        }
-      }
-    })
+      if (frame.text) applyTextDelta(frame.text)
+      return frame.done === true
+    }
+    await readResponseStream(
+      upstreamResponse.body,
+      handleFramePayload,
+      { onPlainText: applyTextDelta, contentType, idleTimeoutMs, firstPacketTimeoutMs, signal },
+    )
 
     if (error && code === OVER_LIMIT_CODE && !emitted && attempt < maxRetry && budget > 2000) {
       budget = Math.max(2000, Math.floor(budget / 2))
@@ -216,7 +238,7 @@ export async function runTurn(opts) {
       !reasoning.trim() &&
       (heldOutput === "" || heldLooksBroken || !text.trim())
 
-    if (!error && tools.length > 0 && rejected.length > 0 && !reminderUsed) {
+    if (!error && tools.length > 0 && rejected.length > 0 && !reminderUsed && !emitted && !reasoning.trim()) {
       reminderUsed = true
       reminderText = `上一轮工具调用被拒绝：${escapeToolMarkup(rejected.join("；"))}。请修正参数后只输出一次带 request_id="${requestId}" 的 <tool_call request_id="${requestId}"> 标记。`
       continue
