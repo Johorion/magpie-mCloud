@@ -25,6 +25,11 @@ function hangingFetch(_url, init) {
   })
 }
 
+function holdEventLoop(milliseconds) {
+  const holdTimer = setTimeout(() => {}, milliseconds)
+  return () => clearTimeout(holdTimer)
+}
+
 test("默认超时常量：JSON 30 秒、首包 60 秒、流式空闲 120 秒，不再有 300 秒整请求上限", () => {
   assert.equal(DEFAULT_JSON_TIMEOUT_MS, 30_000)
   assert.equal(DEFAULT_FIRST_PACKET_TIMEOUT_MS, 60_000)
@@ -44,17 +49,27 @@ test("超时环境变量：合法值覆盖默认，空值/非数字/越界回落
 })
 
 test("postJson：上游挂起时按 timeoutMs 超时中止", async () => {
-  await assert.rejects(
-    () => postJson("https://json.test.invalid/any", { authorization: "Basic x", body: {}, fetchImpl: hangingFetch, timeoutMs: 25 }),
-    (caughtError) => caughtError?.name === "TimeoutError",
-  )
+  const releaseEventLoop = holdEventLoop(500)
+  try {
+    await assert.rejects(
+      () => postJson("https://json.test.invalid/any", { authorization: "Basic x", body: {}, fetchImpl: hangingFetch, timeoutMs: 25 }),
+      (caughtError) => caughtError?.name === "TimeoutError",
+    )
+  } finally {
+    releaseEventLoop()
+  }
 })
 
 test("postChat：上游挂起时按 timeoutMs 首包超时中止", async () => {
-  await assert.rejects(
-    () => postChat({ authorization: "Basic x", userId: "u-1", dialogue: "你好", fetchImpl: hangingFetch, timeoutMs: 25 }),
-    (caughtError) => caughtError?.name === "TimeoutError",
-  )
+  const releaseEventLoop = holdEventLoop(500)
+  try {
+    await assert.rejects(
+      () => postChat({ authorization: "Basic x", userId: "u-1", dialogue: "你好", fetchImpl: hangingFetch, timeoutMs: 25 }),
+      (caughtError) => caughtError?.name === "TimeoutError",
+    )
+  } finally {
+    releaseEventLoop()
+  }
 })
 
 test("postChat：响应头到达后清除首包定时器，慢流不会被首包超时掐断", async () => {

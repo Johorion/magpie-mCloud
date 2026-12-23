@@ -43,6 +43,7 @@ test("登录窗口：临时 profile 建在系统临时目录，启动失败后�
   const temporaryRoot = fileSystem.mkdtempSync(path.join(operatingSystem.tmpdir(), "mcloud-login-window-"))
   const browserExecutable = path.join(temporaryRoot, "chrome.exe")
   fileSystem.writeFileSync(browserExecutable, "fake browser")
+  fileSystem.chmodSync(browserExecutable, 0o755)
   let launchedArguments = []
   let profileExistedAtLaunch = false
   try {
@@ -81,6 +82,7 @@ test("登录窗口：浏览器进程启动失败时删除临时 profile 并保�
   const temporaryRoot = fileSystem.mkdtempSync(path.join(operatingSystem.tmpdir(), "mcloud-login-spawn-failure-"))
   const browserExecutable = path.join(temporaryRoot, "chrome.exe")
   fileSystem.writeFileSync(browserExecutable, "fake browser")
+  fileSystem.chmodSync(browserExecutable, 0o755)
   let profilePath = ""
   try {
     await assert.rejects(
